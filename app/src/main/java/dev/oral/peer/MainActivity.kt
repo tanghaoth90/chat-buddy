@@ -1,0 +1,1114 @@
+package dev.oral.peer
+
+import android.Manifest
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffColorFilter
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
+import android.content.res.ColorStateList
+import android.os.Bundle
+import android.os.SystemClock
+import android.text.InputType
+import android.text.SpannableStringBuilder
+import android.text.TextUtils
+import android.text.style.StyleSpan
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewTreeObserver
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+class MainActivity : Activity() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private enum class Page { SESSIONS, CHAT, REVIEW }
+    private var page = Page.SESSIONS
+    private var navigation = 0
+    private lateinit var store: SessionStore
+    private lateinit var reviews: ReviewStore
+    private lateinit var session: ChatSession
+    private lateinit var status: TextView
+    private lateinit var sessionTitle: TextView
+    private lateinit var scroll: ScrollView
+    private lateinit var dialogue: LinearLayout
+    private lateinit var draftUser: Pair<View, TextView>
+    private lateinit var draftReply: Pair<View, TextView>
+    private var dialogueDirty = true
+    private lateinit var talk: Button
+    private val history get() = session.turns
+    private var previewUser = ""
+    private var previewReply = ""
+    private var active: Job? = null
+    private var mic: Mic? = null
+    // Non-null while a failed cloud recognition is parked waiting for the user to tap retry;
+    // completing it replays the buffered utterance instead of starting a new recording.
+    private var retrySignal: CompletableDeferred<Unit>? = null
+    private var speaker: PcmSpeaker? = null
+    private var replayId: String? = null
+    private var replayButton: ImageButton? = null
+    private val replyAudio by lazy { ReplyAudioStore(filesDir) }
+    private var generation = 0
+    private val cloud by lazy { Cloud() }
+    private val apiStore by lazy { ApiSettingsStore(filesDir) }
+    private var apiSettings: ApiSettings? = null
+    private var keyCheckJob: Job? = null
+    private var lifecycleVisible = false
+    private val voicePrefs by lazy { getSharedPreferences("voice-engines", MODE_PRIVATE) }
+    private val uiPrefs by lazy { getSharedPreferences("ui", MODE_PRIVATE) }
+    private var textMode = false
+    private val voiceModels by lazy { VoiceModels(filesDir) }
+    private val offlineVoice by lazy { OfflineVoice(voiceModels) }
+    private var voiceJob: Job? = null
+    private fun local(pack: VoicePack) = voicePrefs.getBoolean(pack.folder, false)
+    private fun speakReplies() = uiPrefs.getBoolean("speakReplies", true)
+    private fun voiceMode() = "识别：${if (local(VoicePack.ASR)) "端侧" else "云端"} · 朗读：${if (local(VoicePack.TTS)) "端侧" else "云端"}"
+    private fun readyStatus(): String {
+        val settings = apiSettings ?: return "暂时读不到 API 配置，原配置未改动"
+        val source = settings.source
+        if (settings.key(source.credential).isBlank()) return "先配置${source.credential.label}，再按住说话"
+        val cloudVoiceNeeded = if (speakReplies()) VoicePack.entries.any { !local(it) } else !local(VoicePack.ASR)
+        if (cloudVoiceNeeded && settings.key(ApiCredential.VOICE).isBlank()) return "使用云端语音时，请先配置语音 API Key"
+        val base = "${source.label} · ${voiceMode()}"
+        return if (speakReplies()) base else "$base · 语音回复关"
+    }
+    private var stickToBottom = true
+    private var followScheduled = false
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        apiSettings = runCatching { apiStore.load() }.getOrNull()
+        store = SessionStore(filesDir).also { it.migrateLegacy() }
+        reviews = ReviewStore(filesDir)
+        scope.launch(Dispatchers.IO) { runCatching { replyAudio.prune() } }
+        val id = savedInstanceState?.getString("session")
+        val restored = id?.let { runCatching { store.load(it) }.getOrNull() }
+        if (restored == null) showSessions() else {
+            showChat(restored)
+            if (savedInstanceState?.getBoolean("review") == true) openReview()
+        }
+    }
+
+    private val ink = Color.rgb(21, 42, 40)
+    private val muted = Color.rgb(83, 111, 108)
+    private val accent = Color.rgb(17, 108, 103)
+    private val chatBg = Color.rgb(241, 247, 246)
+    private var listIndex = 0
+    private var listTop = 0
+    private var chatPosition: Int? = null // null means follow the latest message.
+
+    private fun label(value: CharSequence, size: Float, color: Int = ink, bold: Boolean = false) = TextView(this).apply {
+        text = value; textSize = size; setTextColor(color)
+        if (bold) setTypeface(null, Typeface.BOLD)
+    }
+
+    private fun rounded(color: Int, radius: Int) = GradientDrawable().apply {
+        setColor(color); cornerRadius = dp(radius).toFloat()
+    }
+
+    private fun actionsButton(title: String, filled: Boolean = false, click: () -> Unit) = Button(this).apply {
+        text = title; isAllCaps = false; textSize = 14f; minHeight = dp(48); minimumHeight = dp(48); minWidth = 0; minimumWidth = 0
+        setPadding(dp(12), 0, dp(12), 0); stateListAnimator = null
+        setTextColor(if (filled) Color.WHITE else accent)
+        background = RippleDrawable(ColorStateList.valueOf(0x22266864), rounded(if (filled) accent else Color.TRANSPARENT, 14), rounded(Color.WHITE, 14))
+        setOnClickListener { click() }
+    }
+
+    private fun column(color: Int = Color.WHITE) = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL; setBackgroundColor(color)
+    }
+
+    private fun line(root: LinearLayout) {
+        root.addView(View(this).apply { setBackgroundColor(Color.rgb(223, 234, 232)) }, LinearLayout.LayoutParams(-1, dp(1)))
+    }
+
+    private fun avatar(size: Int) = ImageView(this).apply {
+        setImageResource(R.mipmap.ic_launcher)
+        layoutParams = LinearLayout.LayoutParams(dp(size), dp(size))
+        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+    }
+
+    private fun header(root: LinearLayout, title: String, back: String?, actions: List<Button>): TextView {
+        val bar = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(8), 0, dp(8), 0); minimumHeight = dp(60) }
+        if (back != null) bar.addView(actionsButton("‹ $back") { goBack() })
+        val heading = label(title, if (back == null) 23f else 18f, bold = true).apply {
+            maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(8), 0, dp(4), 0)
+            if (android.os.Build.VERSION.SDK_INT >= 28) isAccessibilityHeading = true
+        }
+        bar.addView(heading, LinearLayout.LayoutParams(0, -2, 1f))
+        actions.forEach { bar.addView(it) }
+        root.addView(bar, LinearLayout.LayoutParams(-1, -2)); line(root)
+        return heading
+    }
+
+    private fun showSessions() {
+        page = Page.SESSIONS
+        chatPosition = null
+        val root = column()
+        header(root, "会话", null, listOf(actionsButton("配置") { configure() }, actionsButton("＋ 新会话", true) { newSession() }))
+        val intro = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL; setBackgroundColor(chatBg); setPadding(dp(18), dp(15), dp(18), dp(15))
+        }
+        intro.addView(avatar(44))
+        val brand = column(chatBg).apply {
+            setPadding(dp(12), 0, 0, 0)
+            addView(label("英语口语搭子", 16f, bold = true))
+            addView(label("想聊什么，由你开头。", 13f, muted))
+        }
+        intro.addView(brand); root.addView(intro); line(root)
+
+        val sessions = store.list()
+        if (sessions.isEmpty()) {
+            root.addView(label("还没有会话，点右上角开始聊。", 15f, muted).apply {
+                gravity = Gravity.CENTER; setPadding(dp(24), dp(40), dp(24), dp(40))
+            }, LinearLayout.LayoutParams(-1, -2))
+        } else {
+            val list = ListView(this).apply {
+                divider = android.graphics.drawable.ColorDrawable(Color.rgb(228, 236, 235)); dividerHeight = dp(1)
+                clipToPadding = false
+            }
+            list.adapter = object : BaseAdapter() {
+                override fun getCount() = sessions.size
+                override fun getItem(position: Int) = sessions[position]
+                override fun getItemId(position: Int) = position.toLong()
+                override fun getView(position: Int, recycled: View?, parent: android.view.ViewGroup): View {
+                    val row = recycled as? SessionRow ?: SessionRow()
+                    row.bind(getItem(position))
+                    return row
+                }
+            }
+            list.setOnItemClickListener { _, _, position, _ ->
+                listIndex = list.firstVisiblePosition
+                listTop = list.getChildAt(0)?.top ?: 0
+                runCatching { store.load(sessions[position].id) }
+                    .onSuccess { showChat(it) }
+                    .onFailure { Toast.makeText(this, "这条会话暂时打不开", Toast.LENGTH_SHORT).show() }
+            }
+            root.addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
+            list.setSelectionFromTop(listIndex.coerceIn(0, sessions.lastIndex), listTop)
+        }
+        setContentView(root)
+    }
+
+    private inner class SessionRow : LinearLayout(this@MainActivity) {
+        private val name = label("", 16f, bold = true)
+        private val time = label("", 12f, muted)
+        private val excerpt = label("", 14f, muted)
+        init {
+            gravity = Gravity.CENTER_VERTICAL; minimumHeight = dp(76)
+            setPadding(dp(18), dp(10), dp(18), dp(10))
+            addView(avatar(44))
+            val detail = LinearLayout(this@MainActivity).apply {
+                orientation = VERTICAL; setPadding(dp(12), 0, 0, 0)
+            }
+            val top = LinearLayout(this@MainActivity).apply { gravity = Gravity.CENTER_VERTICAL }
+            name.maxLines = 1; name.ellipsize = TextUtils.TruncateAt.END
+            top.addView(name, LayoutParams(0, -2, 1f))
+            time.setPadding(dp(8), 0, 0, 0); top.addView(time)
+            detail.addView(top)
+            excerpt.maxLines = 1; excerpt.ellipsize = TextUtils.TruncateAt.END
+            excerpt.setPadding(0, dp(3), 0, 0); detail.addView(excerpt)
+            addView(detail, LayoutParams(0, -2, 1f))
+        }
+        fun bind(item: SessionMeta) {
+            name.text = item.title
+            time.text = dateLabel(item.updatedAt)
+            excerpt.text = item.preview
+        }
+    }
+
+    private fun dateLabel(at: Long): String {
+        val date = Date(at)
+        val today = SimpleDateFormat("yyyyMMdd", Locale.ROOT)
+        val isToday = today.format(date) == today.format(Date())
+        return SimpleDateFormat(if (isToday) "HH:mm" else "MM-dd", Locale.ROOT).format(date)
+    }
+
+    private fun showChat(target: ChatSession, restore: Boolean = false) {
+        session = target
+        page = Page.CHAT
+        dialogueDirty = true
+        followScheduled = false
+        val y = if (restore) chatPosition else null
+        stickToBottom = y == null
+        val root = column(chatBg)
+        val top = column()
+        sessionTitle = header(top, session.title, "会话", listOf(actionsButton("复盘") { openReview() }))
+        root.addView(top)
+        val content = column(chatBg).apply { setPadding(dp(14), dp(14), dp(14), dp(12)) }
+        dialogue = column(chatBg)
+        draftUser = bubble(true, "", "识别中", true)
+        draftReply = bubble(false, "", draft = true)
+        content.addView(dialogue); content.addView(draftUser.first); content.addView(draftReply.first)
+        scroll = ScrollView(this).apply {
+            isFillViewport = true; addView(content)
+            setOnScrollChangeListener { _, _, _, _, _ -> if (page == Page.CHAT && this === scroll) stickToBottom = !canScrollVertically(1) }
+        }
+        root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        line(root)
+        val composer = column().apply { setPadding(dp(14), dp(6), dp(14), dp(12)) }
+        status = label(readyStatus(), 12f, muted).apply {
+            setPadding(dp(2), dp(2), 0, dp(6)); accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        composer.addView(status)
+        val controls = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        val toggle = modeToggleButton()
+        controls.addView(toggle, LinearLayout.LayoutParams(dp(42), dp(42)))
+        talk = actionsButton("按住说话", true) { if (mic == null) begin() else finishMic() }.apply {
+            textSize = 18f; minHeight = dp(54); minimumHeight = dp(54)
+            setOnTouchListener { v, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        v.isPressed = true
+                        // Parked recognition retry: do not start a new capture, ACTION_UP replays.
+                        if (retrySignal == null) begin()
+                        true
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        v.isPressed = false
+                        val signal = retrySignal
+                        if (signal != null) signal.complete(Unit) else finishMic()
+                        true
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        v.isPressed = false
+                        reset("已取消这轮")
+                        true
+                    }
+                    else -> true
+                }
+            }
+        }
+        controls.addView(talk, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(8) })
+        val textPanel = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        val input = EditText(this).apply {
+            hint = "打字发消息，搭子只回文字"
+            textSize = 16f
+            minHeight = dp(46); minimumHeight = dp(46)
+            background = rounded(Color.WHITE, 12).apply { setStroke(dp(1), Color.rgb(202, 219, 216)) }
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            imeOptions = EditorInfo.IME_ACTION_SEND
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            setOnEditorActionListener { v, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_SEND) { sendText(v as EditText); true } else false
+            }
+        }
+        val send = actionsButton("发送", true) { sendText(input) }.apply { minHeight = dp(46); minimumHeight = dp(46) }
+        textPanel.addView(input, LinearLayout.LayoutParams(0, -2, 1f))
+        textPanel.addView(send, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(8) })
+        controls.addView(textPanel, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(8) })
+        fun applyMode() {
+            talk.visibility = if (textMode) View.GONE else View.VISIBLE
+            textPanel.visibility = if (textMode) View.VISIBLE else View.GONE
+            toggle.setImageResource(if (textMode) R.drawable.ic_mic else R.drawable.ic_keyboard)
+            toggle.contentDescription = if (textMode) "切换回语音说话" else "切换到文字输入"
+            val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
+            if (textMode) {
+                input.requestFocus()
+                imm.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
+            } else {
+                imm.hideSoftInputFromWindow(input.windowToken, 0)
+                input.clearFocus()
+            }
+        }
+        toggle.setOnClickListener {
+            if (mic != null || active?.isActive == true) reset(readyStatus())
+            textMode = !textMode
+            uiPrefs.edit().putBoolean("textMode", textMode).apply()
+            applyMode()
+        }
+        textMode = uiPrefs.getBoolean("textMode", false)
+        applyMode()
+        composer.addView(controls); root.addView(composer)
+        setContentView(root)
+        render()
+        if (y != null) afterLayout(scroll) { it.scrollTo(0, y); stickToBottom = !it.canScrollVertically(1) }
+        if (textMode) input.post {
+            input.requestFocus()
+            (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
+        }
+    }
+
+    private fun modeToggleButton() = ImageButton(this).apply {
+        scaleType = ImageView.ScaleType.CENTER_INSIDE
+        val p = dp(9); setPadding(p, p, p, p)
+        stateListAnimator = null
+        isClickable = true
+        colorFilter = PorterDuffColorFilter(accent, PorterDuff.Mode.SRC_IN)
+        val base = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.rgb(233, 244, 241))
+        }
+        val mask = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.WHITE) }
+        background = RippleDrawable(ColorStateList.valueOf(0x33266864), base, mask)
+        layoutParams = LinearLayout.LayoutParams(dp(42), dp(42))
+    }
+
+    private fun dp(x: Int) = (x * resources.displayMetrics.density + .5f).toInt()
+    private fun configure() {
+        reset(readyStatus())
+        val body = column().apply { setPadding(dp(20), dp(4), dp(20), dp(12)) }
+        val dialog = AlertDialog.Builder(this).setTitle("配置")
+            .setView(ScrollView(this).apply { addView(body) }).setNegativeButton("关闭", null).create()
+        fun row(title: String, detail: String, action: () -> Unit) {
+            val content = column().apply {
+                background = RippleDrawable(ColorStateList.valueOf(0x22266864), rounded(Color.WHITE, 12), rounded(Color.WHITE, 12))
+                setPadding(dp(6), dp(12), dp(6), dp(12))
+                isFocusable = true
+                setOnClickListener { dialog.dismiss(); action() }
+                addView(label(title, 16f, bold = true))
+                addView(label(detail, 13f, muted).apply { setPadding(0, dp(3), 0, 0) })
+            }
+            body.addView(content, LinearLayout.LayoutParams(-1, -2)); line(body)
+        }
+        row("语言模型来源", "当前：${apiSettings?.source?.label ?: "不可用"} · 用于接话和复盘") { configureSource() }
+        row("语音引擎", voiceMode()) { configureVoice() }
+        row(
+            "语音回复（全局）",
+            if (speakReplies()) "已开启 · 说话后搭子朗读回复，消耗 TTS"
+            else "已关闭 · 说话也只回文字，不调用朗读、不缓存语音，点小喇叭仍可手动重听",
+        ) {
+            uiPrefs.edit().putBoolean("speakReplies", !speakReplies()).apply()
+            configure()
+        }
+        body.addView(label("API KEY", 12f, accent, true).apply { setPadding(dp(6), dp(14), 0, 0) })
+        ApiCredential.entries.forEach { credential ->
+            val settings = apiSettings
+            val detail = when {
+                settings == null -> "无法读取 · 原配置未改动"
+                settings.key(credential).isNotBlank() -> "已配置 · 可更换"
+                else -> "未配置 · 可添加"
+            }
+            row(credential.label, detail) { configureKey(credential) { configure() } }
+        }
+        dialog.show()
+    }
+
+    private fun configureSource() {
+        val settings = apiSettings ?: run { showConfigReadError(); return }
+        val sources = LlmSource.entries
+        val dialog = AlertDialog.Builder(this).setTitle("语言模型来源")
+            .setSingleChoiceItems(sources.map {
+                "${it.label} · ${if (settings.key(it.credential).isBlank()) "未配置 Key" else "已配置 Key"}"
+            }.toTypedArray(), sources.indexOf(settings.source), null)
+            .setNegativeButton("返回") { _, _ -> configure() }
+            .setPositiveButton("应用", null).create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val target = sources[dialog.listView.checkedItemPosition]
+                if (target == settings.source) { dialog.dismiss(); configure(); return@setOnClickListener }
+                if (settings.key(target.credential).isBlank()) {
+                    dialog.dismiss()
+                    configureKey(target.credential) { configureSource() }
+                    return@setOnClickListener
+                }
+                if (saveApiSettings(settings.withSource(target))) {
+                    dialog.dismiss(); configure()
+                }
+            }
+        }
+        dialog.show()
+    }
+
+    private fun showConfigReadError() {
+        Toast.makeText(this, "暂时读不到 API 配置，未覆盖原配置。", Toast.LENGTH_LONG).show()
+    }
+
+    private fun saveApiSettings(settings: ApiSettings): Boolean = runCatching { apiStore.save(settings) }
+        .onSuccess {
+            apiSettings = settings
+            if (page == Page.CHAT) status.text = readyStatus()
+        }
+        .onFailure { Toast.makeText(this, "未能确认配置已保存，请稍后重试。", Toast.LENGTH_LONG).show() }.isSuccess
+
+    private fun configureVoice() {
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(22), dp(8), dp(22), 0) }
+        val note = TextView(this).apply { text = "识别和朗读可以独立切换。对话仍需联网，识别结果会以文字发给当前选中的语言模型服务。" }
+        body.addView(note)
+        val buttons = VoicePack.entries.associateWith { pack ->
+            Button(this).apply { isAllCaps = false; body.addView(this) }
+        }
+        fun refresh() = buttons.forEach { (pack, button) ->
+            val mode = if (local(pack)) "端侧" else "云端"
+            val task = voiceJob?.isActive == true
+            button.isEnabled = !task
+            button.text = if (voiceModels.ready(pack)) "${pack.label} · 当前 $mode，点击切换"
+                else "下载${pack.label}模型（${pack.size}）"
+        }
+        val stopDownload = Button(this).apply {
+            text = "取消下载"; visibility = View.GONE
+            setOnClickListener { voiceJob?.cancel() }
+        }
+        body.addView(stopDownload)
+        val dialog = AlertDialog.Builder(this).setTitle("语音引擎").setView(body)
+            .setNegativeButton("关闭", null).create()
+        buttons.forEach { (pack, button) -> button.setOnClickListener {
+            if (voiceModels.ready(pack)) {
+                voicePrefs.edit().putBoolean(pack.folder, !local(pack)).apply()
+                if (page == Page.CHAT) status.text = readyStatus()
+                refresh()
+            } else if (voiceJob?.isActive != true) {
+                note.text = "准备${pack.label}模型… 建议使用 Wi-Fi。下载完成后再手动切换。"
+                stopDownload.visibility = View.VISIBLE
+                voiceJob = scope.launch(start = CoroutineStart.LAZY) {
+                    try {
+                        voiceModels.install(pack) { message -> runOnUiThread { if (dialog.isShowing) note.text = message } }
+                        note.text = "${pack.label}模型已就绪，点击对应按钮切换。"
+                    } catch (e: CancellationException) {
+                        note.text = "已取消下载，当前语音设置未改变。"
+                        throw e
+                    } catch (e: Exception) {
+                        note.text = (e as? StageError)?.message ?: "下载或安装失败（${e.javaClass.simpleName}），可重试。"
+                    } finally {
+                        voiceJob = null; stopDownload.visibility = View.GONE; refresh()
+                    }
+                }
+                voiceJob?.start(); refresh()
+            }
+        } }
+        dialog.setOnDismissListener { voiceJob?.cancel() }
+        refresh()
+        dialog.show()
+    }
+
+    private fun configureKey(credential: ApiCredential, back: () -> Unit = {}) {
+        val previous = apiSettings ?: run { showConfigReadError(); return }
+        reset(readyStatus())
+        val hasKey = previous.key(credential).isNotBlank()
+        val fields = column().apply { setPadding(dp(22), dp(8), dp(22), dp(4)) }
+        val input = EditText(this).apply {
+            hint = "粘贴新的 API Key"; isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+            isSaveEnabled = false
+            setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING)
+        }
+        val feedback = label("", 14f, muted).apply {
+            setPadding(0, dp(8), 0, dp(4))
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        fields.addView(input)
+        fields.addView(feedback)
+        val verifyNote = if (credential == ApiCredential.VOICE) "只测试识别和朗读连接，不发送录音或聊天。"
+            else "会发一条极短的测试请求，可能产生少量费用，不发送聊天内容。"
+        val dialog = AlertDialog.Builder(this).setTitle(credential.label)
+            .setMessage((if (hasKey) "已有 Key。只有新 Key 验证通过才会替换。" else "新 Key 验证通过才会保存。") + verifyNote)
+            .setView(fields).setNegativeButton("取消", null)
+            .setPositiveButton("验证并保存", null).create()
+        var job: Job? = null
+        dialog.setOnDismissListener {
+            job?.cancel()
+            input.text.clear()
+            if (!isFinishing && !isDestroyed && !isChangingConfigurations && lifecycleVisible) back()
+        }
+        dialog.setOnShowListener {
+            val save = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            save.setOnClickListener {
+                val newKey = input.text.toString().trim()
+                val updated = try { previous.withKey(credential, newKey) } catch (_: IllegalArgumentException) {
+                    input.error = "请粘贴完整的 Key，不能留空或包含空格"
+                    return@setOnClickListener
+                }
+                // Don't change the file or selected provider until the real service accepts this key.
+                save.isEnabled = false; input.isEnabled = false
+                feedback.text = "正在验证…"
+                job = scope.launch {
+                    try {
+                        cloud.verifyKey(credential, newKey)
+                        ensureActive()
+                        if (!dialog.isShowing) return@launch
+                        if (saveApiSettings(updated)) {
+                            Toast.makeText(this@MainActivity, "${credential.label}已保存", Toast.LENGTH_SHORT).show()
+                            dialog.dismiss()
+                        } else feedback.text = "验证通过，但保存未确认。"
+                    } catch (_: TimeoutCancellationException) {
+                        feedback.text = "连接超时，未保存。可重试。"
+                    } catch (e: CancellationException) {
+                        feedback.text = "验证已取消，未保存。"
+                        throw e
+                    } catch (e: Exception) {
+                        feedback.text = "${(e as? StageError)?.message ?: "验证没有通过"}，未保存。"
+                    } finally {
+                        if (dialog.isShowing) { save.isEnabled = true; input.isEnabled = true }
+                    }
+                }
+                keyCheckJob = job
+            }
+        }
+        dialog.show()
+    }
+
+    private fun persist() {
+        // Sessions cap at SESSION_TURN_LIMIT turns. Save atomically before the list can read them.
+        runCatching { store.save(session) }.onFailure { Toast.makeText(this, "会话暂时保存失败", Toast.LENGTH_SHORT).show() }
+    }
+
+    private fun addTurn(role: String, text: String, silent: Boolean = false, localTts: Boolean = false): Turn {
+        val hadUser = history.any { it.role == "user" }
+        val turn = Turn(role, text, silent = silent, localTts = localTts)
+        history.add(turn)
+        if (history.size > SESSION_TURN_LIMIT) history.removeAt(0)
+        if (role == "user" && !hadUser) {
+            session.title = SessionStore.defaultTitle(history, session.createdAt)
+            sessionTitle.text = session.title
+        }
+        dialogueDirty = true
+        persist()
+        return turn
+    }
+
+    private fun bubble(user: Boolean, text: String, caption: String? = null, draft: Boolean = false, turn: Turn? = null): Pair<View, TextView> {
+        val row = LinearLayout(this).apply {
+            gravity = (if (user) Gravity.END else Gravity.START) or Gravity.TOP
+            setPadding(0, 0, 0, dp(10))
+        }
+        if (!user) row.addView(avatar(30).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(30), dp(30)).apply { marginEnd = dp(8); topMargin = dp(2) }
+        })
+        val card = column().apply {
+            background = rounded(if (user) Color.rgb(210, 239, 231) else Color.WHITE, 16)
+            setPadding(dp(13), dp(9), dp(13), dp(9))
+        }
+        if (caption != null) card.addView(label(caption, 12f, accent, true).apply { setPadding(0, 0, 0, dp(3)) })
+        val message = label(text, 16f).apply {
+            // Outer padding 28, avatar 30+8, outside button 34+8, and the card's own 26dp inner padding.
+            val reserved = dp(28 + 38 + 42 + 26)
+            maxWidth = minOf(dp(420), resources.displayMetrics.widthPixels - reserved)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            if (!draft) setTextIsSelectable(true)
+        }
+        card.addView(message, LinearLayout.LayoutParams(-2, -2))
+        row.addView(card, LinearLayout.LayoutParams(-2, -2))
+        if (!draft && turn?.role == "assistant") {
+            row.addView(replayIconButton(turn), LinearLayout.LayoutParams(dp(34), dp(34)).apply {
+                marginStart = dp(8)
+                gravity = Gravity.CENTER_VERTICAL
+            })
+        }
+        return row to message
+    }
+
+    private fun replayIconButton(turn: Turn): ImageButton {
+        val size = dp(34)
+        return ImageButton(this).apply {
+            setImageResource(R.drawable.ic_replay_speaker)
+            colorFilter = PorterDuffColorFilter(accent, PorterDuff.Mode.SRC_IN)
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            val padding = dp(8)
+            setPadding(padding, padding, padding, padding)
+            stateListAnimator = null
+            isClickable = true
+            contentDescription = "重听搭子的这条回复"
+            val base = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.rgb(233, 244, 241))
+            }
+            val mask = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.WHITE) }
+            background = RippleDrawable(ColorStateList.valueOf(0x33266864), base, mask)
+            layoutParams = LinearLayout.LayoutParams(size, size)
+            setOnClickListener { replay(turn, this) }
+        }
+    }
+
+    private fun render() {
+        if (page != Page.CHAT) return
+        if (dialogueDirty) {
+            dialogueDirty = false
+            dialogue.removeAllViews()
+            if (history.isEmpty()) {
+                dialogue.addView(label("想不起来的词，可以夹中文。", 14f, muted).apply {
+                    gravity = Gravity.CENTER; setPadding(0, dp(18), 0, dp(20))
+                })
+            } else history.forEach { dialogue.addView(bubble(it.role == "user", it.text, turn = it).first) }
+        }
+        fun update(draft: Pair<View, TextView>, text: String) {
+            draft.first.visibility = if (text.isBlank()) View.GONE else View.VISIBLE
+            if (draft.second.text.toString() != text) draft.second.text = text
+        }
+        update(draftUser, previewUser); update(draftReply, previewReply)
+        followBottom()
+    }
+
+    private fun afterLayout(view: ScrollView, block: (ScrollView) -> Unit) {
+        view.viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
+            override fun onPreDraw(): Boolean {
+                view.viewTreeObserver.removeOnPreDrawListener(this)
+                if (page == Page.CHAT && view === scroll) block(view)
+                return true
+            }
+        })
+        view.invalidate()
+    }
+
+    private fun followBottom() {
+        if (!stickToBottom || followScheduled) return
+        followScheduled = true
+        afterLayout(scroll) { view ->
+            followScheduled = false
+            if (stickToBottom) view.scrollTo(0, (view.getChildAt(0).height - view.height).coerceAtLeast(0))
+        }
+    }
+
+    private fun newSession() {
+        runCatching { store.create() }.onSuccess { listIndex = 0; listTop = 0; showChat(it) }
+            .onFailure { Toast.makeText(this, "暂时无法创建会话", Toast.LENGTH_SHORT).show() }
+    }
+
+    private fun goBack() {
+        when (page) {
+            Page.REVIEW -> { navigation++; reviewJob?.cancel(); showChat(session, restore = true) }
+            Page.CHAT -> { reset(readyStatus()); showSessions() }
+            Page.SESSIONS -> finish()
+        }
+    }
+
+    @Deprecated("Android Back compatibility")
+    override fun onBackPressed() = goBack()
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        if (page != Page.SESSIONS) {
+            outState.putString("session", session.id)
+            outState.putBoolean("review", page == Page.REVIEW)
+        }
+        super.onSaveInstanceState(outState)
+    }
+
+    private fun reset(message: String) {
+        generation++
+        active?.cancel(); active = null
+        replayId = null
+        retrySignal = null
+        mic = null; speaker?.close(); speaker = null
+        previewUser = ""; previewReply = ""
+        if (page == Page.CHAT) {
+            talk.text = "按住说话"; status.text = message; render()
+        }
+    }
+    private suspend fun speakReplies(localTts: Boolean, voiceKey: String, sentences: Channel<String>, play: suspend (ByteArray, Int) -> Unit) {
+        if (localTts) offlineVoice.synthesize(sentences, play)
+        else cloud.synthesize(voiceKey, sentences) { play(it, 16_000) }
+    }
+
+    private fun replay(turn: Turn, button: ImageButton) {
+        if (page != Page.CHAT || turn.role != "assistant") return
+        if (replayId == turn.id) { reset("已停止重听"); return }
+        reset("正在准备重听…")
+        replayId = turn.id
+        replayButton = button
+        button.setImageResource(R.drawable.ic_replay_stop)
+        button.contentDescription = "停止重听"
+        val token = generation
+        val localEngineNow = local(VoicePack.TTS)
+        val voiceKey = apiSettings?.key(ApiCredential.VOICE).orEmpty()
+        active = scope.launch {
+            var track: PcmSpeaker? = null
+            try {
+                val clip = withContext(Dispatchers.IO) { replyAudio.read(turn.id) }
+                // Cloud TTS holds upgrade priority: while the global engine is cloud, a cached
+                // on-device clip is replaced by fresh cloud synthesis and overwritten. On-device
+                // synthesis never replaces a cloud clip. On a true miss, spoken replies keep
+                // their original engine; silent (text-mode) turns follow the current toggle.
+                val upgradeToCloud = clip != null && clip.local && !localEngineNow
+                val resynthLocal = if (clip == null) (if (turn.silent) localEngineNow else turn.localTts) else false
+                val needSynth = clip == null || upgradeToCloud
+                val capture = if (needSynth) ReplyAudioCapture() else null
+                suspend fun play(pcm: ByteArray, rate: Int) = withContext(Dispatchers.Main.immediate) {
+                    if (token != generation) throw CancellationException()
+                    val s = track ?: PcmSpeaker(rate).also {
+                        track = it; speaker = it
+                        status.text = when {
+                            upgradeToCloud -> "正在云端替换端侧缓存…"
+                            needSynth -> "正在重听 · ${if (resynthLocal) "端侧" else "云端"}朗读"
+                            clip.original -> "正在重听原音"
+                            else -> "正在重听缓存音频"
+                        }
+                    }
+                    capture?.append(pcm, rate)
+                    s.write(pcm)
+                }
+                if (clip != null && !upgradeToCloud) play(clip.pcm, clip.rate) else {
+                    if (!resynthLocal && voiceKey.isBlank()) throw StageError("没有原音缓存 · 请先配置云端语音 API Key")
+                    // Reserve/repair the slot so the explicitly requested synthesis is cached.
+                    withContext(Dispatchers.IO) { runCatching { replyAudio.remember(turn.id) } }
+                    status.text = when {
+                        upgradeToCloud -> "正在云端替换端侧缓存…"
+                        resynthLocal -> "正在端侧合成…"
+                        else -> "正在云端合成…"
+                    }
+                    val pieces = mutableListOf<String>()
+                    SentenceBuffer().apply { push(turn.text, pieces::add); finish(pieces::add) }
+                    val sentences = Channel<String>(pieces.size).apply {
+                        pieces.forEach { trySend(it) }; close()
+                    }
+                    try { speakReplies(resynthLocal, voiceKey, sentences, ::play) } finally { sentences.cancel() }
+                }
+                track?.drain()
+                if (capture != null) saveReplyAudio(turn.id, capture, original = false, local = resynthLocal)
+                if (token == generation) status.text = "重听结束 · ${voiceMode()}"
+            } catch (_: TimeoutCancellationException) {
+                if (token == generation) status.text = "重听超时，可再试一次"
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                if (token == generation) status.text = (e as? StageError)?.message ?: "暂时无法重听，可再试一次"
+            } finally {
+                track?.close()
+                if (speaker === track) speaker = null
+                button.setImageResource(R.drawable.ic_replay_speaker)
+                button.contentDescription = "重听搭子的这条回复"
+                if (replayButton === button) replayButton = null
+                if (token == generation) replayId = null
+            }
+        }
+    }
+
+    private suspend fun saveReplyAudio(id: String, capture: ReplyAudioCapture, original: Boolean = true, local: Boolean = false) = withContext(Dispatchers.IO) {
+        ensureActive()
+        capture.complete(original, local)?.let { clip -> runCatching { replyAudio.save(id, clip) } }
+    }
+
+    private fun finishMic() {
+        mic?.releaseSoon()
+        if (mic != null) {
+            mic = null
+            talk.text = "按住说话（可打断）"
+            status.text = "正在等识别定稿…"
+        }
+    }
+
+    // Text-mode turn: no ASR, no TTS. The reply stays on screen as text and gets no audio
+    // cache entry. Tapping its speaker later synthesizes on demand (see replay).
+    private fun sendText(input: EditText) {
+        val content = input.text.toString().trim()
+        // A new message interrupts any in-flight reply; the reset() below cancels the old job.
+        if (content.isEmpty()) return
+        val settings = apiSettings ?: run { showConfigReadError(); return }
+        val source = settings.source
+        val llmKey = settings.key(source.credential)
+        if (llmKey.isBlank()) { configureKey(source.credential); return }
+        stickToBottom = true
+        reset(readyStatus())
+        val token = generation
+        addTurn("user", content); render()
+        input.setText("")
+        status.text = "搭子在想怎么接话…"
+        active = scope.launch {
+            try {
+                textOnlyReply(source, llmKey, token)
+                if (token == generation) status.text = readyStatus()
+            } catch (_: TimeoutCancellationException) {
+                if (token == generation) status.text = "模型请求超时，可再试一次"
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                if (token == generation) status.text = (e as? StageError)?.message ?: "本轮失败（${e.javaClass.simpleName}）"
+            } finally {
+                if (token == generation) { previewReply = ""; render() }
+            }
+        }
+    }
+
+    // Shared by text input and by voice input while the global spoken-reply switch is off:
+    // stream the LLM reply as on-screen text only, mark the turn silent, never call TTS.
+    private suspend fun textOnlyReply(source: LlmSource, llmKey: String, token: Int) = coroutineScope {
+        val all = StringBuilder()
+        val reply = cloud.reply(source, llmKey, history.toList()) { delta ->
+            all.append(delta)
+            launch { if (token == generation) { previewReply = all.toString(); render() } }
+        }
+        if (token != generation) return@coroutineScope
+        previewReply = ""
+        addTurn("assistant", reply, silent = true); render()
+    }
+    private fun begin() {
+        if (replayId != null) reset(readyStatus())
+        val settings = apiSettings ?: run { showConfigReadError(); return }
+        val source = settings.source
+        val llmKey = settings.key(source.credential)
+        val voiceKey = settings.key(ApiCredential.VOICE)
+        if (llmKey.isBlank()) { configureKey(source.credential); return }
+        val localAsr = local(VoicePack.ASR)
+        val localTts = local(VoicePack.TTS)
+        val voiceRequired = if (speakReplies()) !localAsr || !localTts else !localAsr
+        if (voiceRequired && voiceKey.isBlank()) { configureKey(ApiCredential.VOICE); return }
+        val requiredPacks = if (speakReplies()) VoicePack.entries.toList() else listOf(VoicePack.ASR)
+        val unavailable = requiredPacks.firstOrNull { local(it) && !voiceModels.ready(it) }
+        if (unavailable != null) { status.text = "${unavailable.label}模型未就绪 · 请到配置准备"; return }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 20)
+            return
+        }
+        stickToBottom = true // Pressing to speak begins a new turn, even if the chat was scrolled up.
+        reset("正在听… 松手发送")
+        val turnId = generation
+        val capture = Mic().also { mic = it }
+        val userStarted = SystemClock.elapsedRealtime()
+        talk.text = "松手发送"
+        active = scope.launch {
+            try {
+                val transcript = coroutineScope {
+                    val recording = launch { capture.capture() }
+                    try {
+                        recognize(capture, localAsr, voiceKey, turnId) { text ->
+                            if (turnId == generation) { previewUser = text; render() }
+                        }
+                    } finally { recording.cancel() }
+                }.trim()
+                if (turnId != generation) return@launch
+                mic = null
+                previewUser = ""
+                if (transcript.isBlank()) { status.text = "没听到可识别内容，再试一次"; render(); return@launch }
+                addTurn("user", transcript); render()
+                status.text = "搭子在想怎么接话…"; talk.text = "按住说话（可打断）"
+                if (speakReplies()) {
+                    val elapsed = respond(source, llmKey, voiceKey, turnId, userStarted, localTts)
+                    if (turnId == generation) status.text = if (elapsed != null) "${voiceMode()} · 首段音频 ${elapsed} ms（从开录算）" else readyStatus()
+                } else {
+                    textOnlyReply(source, llmKey, turnId)
+                    if (turnId == generation) status.text = readyStatus()
+                }
+            } catch (_: TimeoutCancellationException) { if (turnId == generation) status.text = "语音或模型请求超时，可再试一次" }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) { if (turnId == generation) status.text = (e as? StageError)?.message ?: "本轮失败（${e.javaClass.simpleName}）" }
+            finally {
+                if (turnId == generation) {
+                    retrySignal = null; mic = null; previewUser = ""; previewReply = ""
+                    talk.text = "按住说话"; render()
+                }
+            }
+        }
+    }
+
+    // Recognition with replay: the utterance is buffered by Mic, so network/ASR failures retry the
+    // same audio. One automatic retry covers transient blips; afterwards the turn parks until the
+    // user taps the talk button (manual retry) or stops the turn.
+    private suspend fun recognize(
+        capture: Mic, localAsr: Boolean, voiceKey: String, turnId: Int, onPartial: (String) -> Unit
+    ): String {
+        if (localAsr) {
+            return offlineVoice.transcribe(capture.frames) { text ->
+                withContext(Dispatchers.Main.immediate) { onPartial(text) }
+            }.trim()
+        }
+        var attempt = 0
+        while (true) {
+            attempt++
+            val source = if (attempt == 1) capture.frames else capture.replay()
+            val outcome = runCatching {
+                // The turn job runs on Dispatchers.Main.immediate, so this non-suspend callback
+                // already arrives on the main thread.
+                cloud.transcribe(voiceKey, source, onPartial)
+            }
+            outcome.getOrNull()?.let { return it.trim() }
+            val cause = outcome.exceptionOrNull()!!
+            // Outer-job cancellation must propagate; an inner withTimeout failure is retriable.
+            if (cause is CancellationException && cause !is TimeoutCancellationException) throw cause
+            if (turnId != generation) throw CancellationException("本轮已被新操作取代")
+            // A genuinely too-short recording fails identically on every replay; don't park on it.
+            if (capture.bufferedBytes() < 9600) throw StageError("录音不足 0.3 秒，按住再说一次")
+            val detail = (cause as? StageError)?.message ?: "网络异常（${cause.javaClass.simpleName}）"
+            if (attempt == 1) {
+                withContext(Dispatchers.Main.immediate) {
+                    if (turnId == generation) {
+                        status.text = "识别连接异常，正在用原录音自动重试…"
+                        talk.text = "重试中…"; render()
+                    }
+                }
+                delay(800)
+                continue
+            }
+            val signal = CompletableDeferred<Unit>()
+            withContext(Dispatchers.Main.immediate) {
+                retrySignal = signal
+                status.text = "识别失败：$detail · 点按右侧按钮用原录音重试，返回会话列表可放弃"
+                talk.text = "点按重试识别"; render()
+            }
+            try {
+                signal.await()
+            } finally {
+                withContext(Dispatchers.Main.immediate) { if (retrySignal === signal) retrySignal = null }
+            }
+            if (turnId != generation) throw CancellationException("本轮已被新操作取代")
+            withContext(Dispatchers.Main.immediate) {
+                if (turnId == generation) { status.text = "正在用原录音重试…"; talk.text = "重试中…"; render() }
+            }
+        }
+    }
+
+    private suspend fun respond(source: LlmSource, llmKey: String, voiceKey: String, turnId: Int, userStarted: Long, localTts: Boolean): Long? = coroutineScope {
+        val pipe = Channel<String>(16)
+        val chunks = SentenceBuffer()
+        val all = StringBuilder()
+        val ui = this
+        var firstAudio: Long? = null
+        val capture = ReplyAudioCapture()
+        val playback = async {
+            var track: PcmSpeaker? = null
+            try {
+                suspend fun play(pcm: ByteArray, rate: Int) = withContext(Dispatchers.Main.immediate) {
+                    if (turnId != generation) throw CancellationException()
+                    val s = track ?: PcmSpeaker(rate).also { track = it; speaker = it }
+                    if (firstAudio == null) {
+                        firstAudio = SystemClock.elapsedRealtime() - userStarted
+                        status.text = if (localTts) "端侧朗读中 · 按住可打断" else "搭子在说 · 按住可打断"
+                    }
+                    capture.append(pcm, rate)
+                    s.write(pcm)
+                }
+                speakReplies(localTts, voiceKey, pipe, ::play)
+                track?.drain()
+            } finally {
+                track?.close()
+                if (speaker === track) speaker = null
+            }
+        }
+        fun send(sentence: String) { if (pipe.trySend(sentence).isFailure) throw StageError("合成句子缓冲已满") }
+        var committed = false // Only accessed on the main dispatcher.
+        try {
+            val reply = cloud.reply(source, llmKey, history.toList()) { delta ->
+                val text = all.append(delta).toString()
+                ui.launch { if (turnId == generation && !committed) { previewReply = text; render() } }
+                chunks.push(delta, ::send)
+            }
+            val saved = if (turnId == generation) {
+                committed = true; previewReply = ""
+                addTurn("assistant", reply, localTts = localTts).also { render() }
+            } else return@coroutineScope null
+            // Reserve its place even if speech is interrupted. Do not cache a partial clip.
+            withContext(NonCancellable + Dispatchers.IO) { runCatching { replyAudio.remember(saved.id) } }
+            chunks.finish(::send)
+            pipe.close()
+            playback.await()
+            saveReplyAudio(saved.id, capture, local = localTts)
+            firstAudio
+        } finally { pipe.cancel(); playback.cancel() }
+    }
+
+    private var reviewJob: Job? = null
+
+    private fun openReview() {
+        if (page != Page.CHAT) return
+        chatPosition = if (stickToBottom) null else scroll.scrollY
+        reset(readyStatus())
+        page = Page.REVIEW
+        val token = ++navigation
+        val target = session
+        showReviewPage(target, message = "正在读取已保存的复盘…", busy = true)
+        reviewJob = scope.launch {
+            try {
+                val saved = withContext(Dispatchers.IO) { reviews.latest(target.id) }
+                if (page == Page.REVIEW && token == navigation) showReviewPage(target, saved)
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) {
+                if (page == Page.REVIEW && token == navigation) showReviewPage(target, message = "暂时读不到已保存的复盘。")
+            }
+        }
+    }
+
+    private fun generateReview(target: ChatSession, previous: SavedReview?) {
+        val settings = apiSettings ?: run { showConfigReadError(); return }
+        val source = settings.source
+        val llmKey = settings.key(source.credential)
+        if (llmKey.isBlank()) {
+            showReviewPage(target, previous, "在会话列表的「配置」中填写${source.credential.label}后即可生成。")
+            return
+        }
+        val input = target.turns.toList()
+        if (input.none { it.role == "user" }) return
+        val token = ++navigation
+        showReviewPage(target, previous, "正在用${source.label}整理这一段对话…", busy = true)
+        reviewJob = scope.launch {
+            try {
+                val text = cloud.review(source, llmKey, input)
+                val saved = withContext(Dispatchers.IO) { reviews.save(target.id, target.title, text) }
+                if (page == Page.REVIEW && token == navigation) showReviewPage(target, saved)
+            } catch (_: TimeoutCancellationException) {
+                if (page == Page.REVIEW && token == navigation) showReviewPage(target, previous, "复盘超时，可以重试。")
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                if (page == Page.REVIEW && token == navigation) showReviewPage(target, previous, (e as? StageError)?.message ?: "生成复盘失败，可以重试。")
+            }
+        }
+    }
+
+    private fun showReviewPage(target: ChatSession, saved: SavedReview? = null, message: String? = null, busy: Boolean = false) {
+        val root = column(chatBg)
+        val bar = column()
+        header(bar, "课后复盘", "聊天", emptyList())
+        root.addView(bar)
+        val content = column(chatBg).apply { setPadding(dp(18), dp(20), dp(18), dp(20)) }
+        content.addView(label(target.title, 19f, bold = true))
+        content.addView(label(saved?.let { "上次生成 · ${SimpleDateFormat("MM-dd HH:mm", Locale.ROOT).format(Date(it.createdAt))}" }
+            ?: "只回顾这一条会话", 13f, muted).apply { setPadding(0, dp(4), 0, dp(14)) })
+        val hasSpeech = target.turns.any { it.role == "user" }
+        val hint = message ?: if (saved == null) {
+            if (hasSpeech) "还没有复盘。生成后，可以在这里回看值得练的词和句式。" else "先聊几句，再回来生成复盘。"
+        } else null
+        if (hint != null) content.addView(label(hint, 15f, muted).apply {
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            setPadding(0, 0, 0, dp(12))
+        })
+        if (saved != null) content.addView(label(formatReview(saved.body), 16f).apply {
+            background = rounded(Color.WHITE, 16); setPadding(dp(16), dp(14), dp(16), dp(14))
+            setLineSpacing(dp(4).toFloat(), 1f); setTextIsSelectable(true)
+        }, LinearLayout.LayoutParams(-1, -2))
+        val panel = ScrollView(this).apply { addView(content); isFillViewport = true }
+        root.addView(panel, LinearLayout.LayoutParams(-1, 0, 1f))
+        if (hasSpeech && !busy) {
+            val footer = column().apply { setPadding(dp(18), dp(10), dp(18), dp(12)) }
+            footer.addView(actionsButton(if (saved == null) "生成复盘" else "重新生成", true) { generateReview(target, saved) }, LinearLayout.LayoutParams(-1, -2))
+            root.addView(footer)
+        }
+        setContentView(root)
+    }
+
+    private fun formatReview(body: String): CharSequence = SpannableStringBuilder().apply {
+        val emphasis = Regex("\\*\\*(.+?)\\*\\*")
+        body.lineSequence().forEachIndexed { index, raw ->
+            if (index > 0) append('\n')
+            val line = raw.trimEnd()
+            val title = Regex("^#{1,6}\\s+").find(line)
+            val text = if (title != null) line.substring(title.range.last + 1) else line.replace(Regex("^[-*]\\s+"), "• ")
+            val start = length
+            var pos = 0
+            for (piece in emphasis.findAll(text)) {
+                append(text.substring(pos, piece.range.first))
+                val boldStart = length
+                append(piece.groupValues[1]); setSpan(StyleSpan(Typeface.BOLD), boldStart, length, 0)
+                pos = piece.range.last + 1
+            }
+            append(text.substring(pos))
+            if (title != null && length > start) setSpan(StyleSpan(Typeface.BOLD), start, length, 0)
+        }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 20) status.text = if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED)
+            "权限已允许 · 再按住说话" else "未获得麦克风权限，可在系统设置中开启"
+    }
+    override fun onStart() {
+        super.onStart()
+        lifecycleVisible = true
+    }
+    override fun onStop() {
+        lifecycleVisible = false
+        keyCheckJob?.cancel()
+        voiceJob?.cancel()
+        reset(readyStatus())
+        super.onStop()
+    }
+    override fun onDestroy() {
+        scope.cancel()
+        super.onDestroy()
+    }
+}
