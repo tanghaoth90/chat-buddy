@@ -6,31 +6,22 @@ import java.io.DataOutputStream
 import java.io.File
 import java.io.IOException
 
-private const val CLIP_LIMIT = 3_200_000 // About 67 seconds at 24 kHz PCM16 mono.
-private const val LEGACY_HEADER_BYTES = 13L // OPC1 + rate + length + original, before engine tagging
-private const val HEADER_BYTES = 14L // Adds one engine byte: 0 cloud, 1 on-device
-private const val PCM_MAGIC = 0x4f504331 // OPC1, legacy 13-byte header without engine byte
-private const val PCM_MAGIC_V2 = 0x4f504332 // OPC2, 14-byte header with cloud/local engine byte
-private val clipName = Regex("[0-9]{19}-[0-9a-f-]{36}\\.pcm")
+private const val CLIP_LIMIT = 3_200_000
+private const val LEGACY_HEADER_BYTES = 13L
+private const val HEADER_BYTES = 14L
+private const val PCM_MAGIC = 0x4f504331
+private const val PCM_MAGIC_V2 = 0x4f504332
 private val uuidName = Regex("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+private val clipName = Regex("[0-9]{19}-(${uuidName.pattern})\\.pcm")
 private fun validPcm(rate: Int, size: Int) = rate in 8_000..48_000 && size in 2..CLIP_LIMIT && size % 2 == 0
-
-// Cache bounds. Re-synthesis costs TTS quota, so clips are not aged out: only a generous
-// total-size cap and an entry-count safety net evict the oldest clips. A 1-2 sentence
-// PCM reply is roughly 0.3-0.5 MB, so 512 MB holds well over a thousand replies.
-internal const val REPLY_CACHE_MAX_AGE_MS = Long.MAX_VALUE // Time-based eviction is available via tests/config but off by default.
-internal const val REPLY_CACHE_MAX_ENTRIES = 1000
-internal const val REPLY_CACHE_MAX_TOTAL_BYTES = 512L * 1024 * 1024
 
 internal data class ReplyAudio(
     val rate: Int,
     val pcm: ByteArray,
     val original: Boolean = true,
-    // true = synthesised on-device (Kokoro); false = cloud TTS. Legacy clips default to cloud.
     val local: Boolean = false,
 )
 
-// Tees playback into a bounded buffer. A mixed-rate or oversized stream is not cacheable.
 internal class ReplyAudioCapture {
     private var samples: ByteArrayOutputStream? = ByteArrayOutputStream()
     private var rate = 0
@@ -46,88 +37,94 @@ internal class ReplyAudioCapture {
         output.write(pcm)
     }
 
-    // Called only once the entire synthesis and playback finished successfully.
+    // Only publish complete audio. No cache entry for interrupted or oversized synthesis.
     fun complete(original: Boolean = true, local: Boolean = false): ReplyAudio? =
         samples?.takeIf { validPcm(rate, it.size()) }
             ?.let { ReplyAudio(rate, it.toByteArray(), original, local) }
 }
 
+internal data class AudioQuota(val entries: Int, val bytes: Long)
+
 internal class ReplyAudioStore(
     filesDir: File,
     private val now: () -> Long = System::currentTimeMillis,
-    private val maxAgeMs: Long = REPLY_CACHE_MAX_AGE_MS,
-    private val maxEntries: Int = REPLY_CACHE_MAX_ENTRIES,
-    private val maxTotalBytes: Long = REPLY_CACHE_MAX_TOTAL_BYTES,
+    private val cloudQuota: AudioQuota = AudioQuota(600, 300L * 1024 * 1024),
+    private val localQuota: AudioQuota = AudioQuota(400, 100L * 1024 * 1024),
 ) {
     private val folder = File(filesDir, "reply-audio")
     private val stage get() = File(folder, ".incoming")
-    private fun slots() = folder.listFiles { file -> file.isFile && clipName.matches(file.name) }
-        .orEmpty().sortedByDescending { it.name }
-    private fun slot(id: String) = slots().firstOrNull { it.name.endsWith("-$id.pcm") }
-    private fun timestamp(file: File) = file.name.substringBefore('-').toLongOrNull() ?: 0L
+    private var lastAccess = 0L
+    private fun slots() = folder.listFiles { file -> file.isFile && clipName.matches(file.name) }.orEmpty()
+    private fun slot(id: String) = if (!uuidName.matches(id)) null else slots().firstOrNull { it.name.endsWith("-$id.pcm") }
 
-    // Drop clips older than the TTL, then excess entries, then the oldest clips until the
-    // total size fits. Replaying never bumps recency, so eviction always follows real arrival.
+    private data class Header(val rate: Int, val length: Int, val original: Boolean, val local: Boolean)
+    private fun header(file: File, input: DataInputStream): Header? {
+        val magic = input.readInt()
+        val rate = input.readInt()
+        val length = input.readInt()
+        val original = input.readBoolean()
+        if (!validPcm(rate, length)) return null
+        val local = when (magic) {
+            PCM_MAGIC -> if (file.length() == LEGACY_HEADER_BYTES + length) false else return null
+            PCM_MAGIC_V2 -> if (file.length() == HEADER_BYTES + length) input.readBoolean() else return null
+            else -> return null
+        }
+        return Header(rate, length, original, local)
+    }
+
+    private fun inspect(file: File): Header? = try {
+        if (file.length() < LEGACY_HEADER_BYTES + 2) null
+        else DataInputStream(file.inputStream()).use { header(file, it) }
+    } catch (_: IOException) { null }
+
+    private fun touch(file: File) {
+        if (lastAccess == 0L) lastAccess = slots().maxOfOrNull { it.lastModified() } ?: 0L
+        lastAccess = maxOf(now(), lastAccess + 1)
+        file.setLastModified(lastAccess)
+    }
+
+    // File mtime tracks accesses across launches; format and paths remain backward compatible.
     @Synchronized fun prune() {
         if (!folder.isDirectory) return
-        val all = slots()
-        val fresh = all.filter { now() - timestamp(it) < maxAgeMs }
-        (all - fresh.toSet()).forEach { it.delete() }
-        val byNewest = fresh.sortedByDescending(::timestamp)
-        byNewest.drop(maxEntries).forEach { it.delete() }
-        val kept = byNewest.take(maxEntries)
-        var total = kept.sumOf { it.length() }
-        for (file in kept.reversed()) {
-            if (total <= maxTotalBytes) break
-            total -= file.length()
-            file.delete()
+        stage.delete()
+        val pools = slots().mapNotNull { file ->
+            val info = inspect(file)
+            if (info == null) { file.delete(); null } else file to info.local
+        }.groupBy({ it.second }, { it.first })
+        for ((local, files) in pools) {
+            val quota = if (local) localQuota else cloudQuota
+            val oldestFirst = files.sortedWith(compareBy<File> { it.lastModified() }.thenBy { it.name })
+            var bytes = files.sumOf { it.length() }
+            var count = files.size
+            for (file in oldestFirst) {
+                if (count <= quota.entries && bytes <= quota.bytes) break
+                val size = file.length()
+                if (file.delete()) { count--; bytes -= size }
+            }
         }
     }
 
-    // Record *new replies* only, even when synthesis is interrupted. Replaying an
-    // earlier message never displaces a recent one or changes its recency.
-    @Synchronized fun remember(id: String) {
-        if (!uuidName.matches(id)) return
-        if (!folder.isDirectory && !folder.mkdirs()) throw IOException("Cannot prepare reply audio cache")
-        val recent = slots()
-        if (recent.any { it.name.endsWith("-$id.pcm") }) return
-        val latest = recent.firstOrNull()?.name?.substringBefore('-')?.toLongOrNull() ?: 0L
-        val next = maxOf(now(), latest + 1).toString().padStart(19, '0')
-        if (File(folder, "$next-$id.pcm").createNewFile()) prune()
-        stage.delete() // A crashed write can leave this one temp file behind.
-    }
+    @Synchronized fun contains(id: String): Boolean = slot(id)?.let(::inspect) != null
 
     @Synchronized fun read(id: String): ReplyAudio? {
         val file = slot(id) ?: return null
-        if (file.length() !in (LEGACY_HEADER_BYTES + 2)..(HEADER_BYTES + CLIP_LIMIT)) return null
         return try {
             DataInputStream(file.inputStream().buffered()).use { input ->
-                val magic = input.readInt()
-                val rate = input.readInt()
-                val length = input.readInt()
-                val original = input.readBoolean()
-                if (!validPcm(rate, length)) return null
-                // OPC1 clips end here (13-byte header, all cloud-era); OPC2 adds one engine byte
-                // and requires an exact size match so a truncated v2 clip cannot masquerade as v1.
-                val local = when (magic) {
-                    PCM_MAGIC -> {
-                        if (file.length() != LEGACY_HEADER_BYTES + length) return null
-                        false
-                    }
-                    PCM_MAGIC_V2 -> {
-                        if (file.length() != HEADER_BYTES + length) return null
-                        input.readBoolean()
-                    }
-                    else -> return null
-                }
-                ReplyAudio(rate, ByteArray(length).also(input::readFully), original, local)
+                val info = header(file, input) ?: return null
+                ReplyAudio(info.rate, ByteArray(info.length).also(input::readFully), info.original, info.local)
+                    .also { touch(file) }
             }
         } catch (_: IOException) { null }
     }
 
     @Synchronized fun save(id: String, clip: ReplyAudio) {
-        if (!validPcm(clip.rate, clip.pcm.size)) return
-        val file = slot(id) ?: return
+        if (!uuidName.matches(id) || !validPcm(clip.rate, clip.pcm.size)) return
+        val quota = if (clip.local) localQuota else cloudQuota
+        if (quota.entries < 1 || clip.pcm.size + HEADER_BYTES > quota.bytes) return
+        val existing = slot(id)
+        if (existing != null && inspect(existing) != null) return // First complete clip wins.
+        if (!folder.isDirectory && !folder.mkdirs()) throw IOException("Cannot prepare reply audio cache")
+        val file = existing ?: File(folder, "${now().coerceAtLeast(0).toString().padStart(19, '0')}-$id.pcm")
         try {
             DataOutputStream(stage.outputStream().buffered()).use { output ->
                 output.writeInt(PCM_MAGIC_V2)
@@ -139,6 +136,7 @@ internal class ReplyAudioStore(
             }
             if (!stage.renameTo(file)) throw IOException("Cannot publish reply audio")
         } finally { stage.delete() }
+        touch(file)
         prune()
     }
 }

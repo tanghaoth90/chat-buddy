@@ -129,9 +129,11 @@ internal class OfflineVoice(private val models: VoiceModels) {
                             // causes multi-second silences after a one-word opener like "Sure").
                             // Cap the added first-audio wait at 350ms.
                             val firstGroup = StringBuilder(first)
-                            while (firstGroup.length < 60) {
-                                val extra = withTimeoutOrNull(350) { sentences.receive() } ?: break
-                                firstGroup.append(' ').append(extra)
+                            withTimeoutOrNull(350) {
+                                while (firstGroup.length < 60) {
+                                    val extra = sentences.receiveCatching().getOrThrow() ?: break
+                                    firstGroup.append(' ').append(extra)
+                                }
                             }
                             clips.send(render(firstGroup.toString()))
                             while (true) {

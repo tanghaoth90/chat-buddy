@@ -715,21 +715,14 @@ class MainActivity : Activity() {
             var track: PcmSpeaker? = null
             try {
                 val clip = withContext(Dispatchers.IO) { replyAudio.read(turn.id) }
-                // Cloud TTS holds upgrade priority: while the global engine is cloud, a cached
-                // on-device clip is replaced by fresh cloud synthesis and overwritten. On-device
-                // synthesis never replaces a cloud clip. On a true miss, spoken replies keep
-                // their original engine; silent (text-mode) turns follow the current toggle.
-                val upgradeToCloud = clip != null && clip.local && !localEngineNow
-                val resynthLocal = if (clip == null) (if (turn.silent) localEngineNow else turn.localTts) else false
-                val needSynth = clip == null || upgradeToCloud
-                val capture = if (needSynth) ReplyAudioCapture() else null
+                val resynthLocal = localEngineNow
+                val capture = if (clip == null) ReplyAudioCapture() else null
                 suspend fun play(pcm: ByteArray, rate: Int) = withContext(Dispatchers.Main.immediate) {
                     if (token != generation) throw CancellationException()
                     val s = track ?: PcmSpeaker(rate).also {
                         track = it; speaker = it
                         status.text = when {
-                            upgradeToCloud -> "正在云端替换端侧缓存…"
-                            needSynth -> "正在重听 · ${if (resynthLocal) "端侧" else "云端"}朗读"
+                            clip == null -> "正在重听 · ${if (resynthLocal) "端侧" else "云端"}朗读"
                             clip.original -> "正在重听原音"
                             else -> "正在重听缓存音频"
                         }
@@ -737,15 +730,9 @@ class MainActivity : Activity() {
                     capture?.append(pcm, rate)
                     s.write(pcm)
                 }
-                if (clip != null && !upgradeToCloud) play(clip.pcm, clip.rate) else {
-                    if (!resynthLocal && voiceKey.isBlank()) throw StageError("没有原音缓存 · 请先配置云端语音 API Key")
-                    // Reserve/repair the slot so the explicitly requested synthesis is cached.
-                    withContext(Dispatchers.IO) { runCatching { replyAudio.remember(turn.id) } }
-                    status.text = when {
-                        upgradeToCloud -> "正在云端替换端侧缓存…"
-                        resynthLocal -> "正在端侧合成…"
-                        else -> "正在云端合成…"
-                    }
+                if (clip != null) play(clip.pcm, clip.rate) else {
+                    if (!resynthLocal && voiceKey.isBlank()) throw StageError("没有音频缓存 · 请先配置云端语音 API Key")
+                    status.text = if (resynthLocal) "正在端侧合成…" else "正在云端合成…"
                     val pieces = mutableListOf<String>()
                     SentenceBuffer().apply { push(turn.text, pieces::add); finish(pieces::add) }
                     val sentences = Channel<String>(pieces.size).apply {
@@ -983,8 +970,6 @@ class MainActivity : Activity() {
                 committed = true; previewReply = ""
                 addTurn("assistant", reply, localTts = localTts).also { render() }
             } else return@coroutineScope null
-            // Reserve its place even if speech is interrupted. Do not cache a partial clip.
-            withContext(NonCancellable + Dispatchers.IO) { runCatching { replyAudio.remember(saved.id) } }
             chunks.finish(::send)
             pipe.close()
             playback.await()

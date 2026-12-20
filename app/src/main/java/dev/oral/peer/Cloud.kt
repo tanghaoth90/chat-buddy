@@ -23,8 +23,7 @@ internal data class Turn(
     val id: String = UUID.randomUUID().toString(),
     // True for text-mode turns: the reply is shown as text only and has no spoken audio cached.
     val silent: Boolean = false,
-    // Engine that originally spoke this reply; a cache-miss replay must resynthesize with the
-    // same engine instead of silently following the current global engine toggle.
+    // Historical metadata only. A cache miss follows the currently selected engine.
     val localTts: Boolean = false,
 )
 internal class StageError(message: String) : IOException(message)

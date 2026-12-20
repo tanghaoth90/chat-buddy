@@ -16,8 +16,8 @@ class ReplyAudioStoreTest {
     @Test fun savedOriginalSurvivesReopenWithItsSampleRate() {
         val store = ReplyAudioStore(files.root)
         val cloud = id(); val local = id()
-        store.remember(cloud); store.save(cloud, ReplyAudio(16_000, bytes))
-        store.remember(local); store.save(local, ReplyAudio(24_000, bytes.reversedArray()))
+        store.save(cloud, ReplyAudio(16_000, bytes))
+        store.save(local, ReplyAudio(24_000, bytes.reversedArray()))
         val reopened = ReplyAudioStore(files.root)
         assertEquals(16_000, reopened.read(cloud)?.rate)
         assertEquals(24_000, reopened.read(local)?.rate)
@@ -25,28 +25,38 @@ class ReplyAudioStoreTest {
         assertArrayEquals(bytes.reversedArray(), reopened.read(local)?.pcm)
     }
 
-    @Test fun newestTenRepliesIncludeInterruptedSlotsAndReadsDontChangeRecency() {
-        val store = ReplyAudioStore(files.root, maxEntries = 10)
-        val ids = List(11) { id() }
-        ids.take(10).forEach { store.remember(it); store.save(it, ReplyAudio(16_000, bytes)) }
-        assertNotNull(store.read(ids.first()))
-        store.remember(ids.last()) // Interrupted: no complete clip.
-        assertNull(store.read(ids.last()))
-        assertNull(store.read(ids.first()))
-        store.save(ids.first(), ReplyAudio(24_000, bytes)) // An old replay cannot displace a newer reply.
-        assertNull(store.read(ids.first()))
-        assertNotNull(store.read(ids[1]))
-        store.save(ids.last(), ReplyAudio(24_000, bytes, original = false)) // A successful recent replay repairs a miss.
-        assertEquals(24_000, store.read(ids.last())?.rate)
-        assertEquals(false, store.read(ids.last())?.original)
-        assertEquals(true, store.read(ids[1])?.original)
-        assertEquals(10, File(files.root, "reply-audio").listFiles()!!.size)
+    @Test fun replayRefreshesLruAcrossReopenWithoutAffectingOtherPool() {
+        val store = ReplyAudioStore(files.root, cloudQuota = AudioQuota(2, 100), localQuota = AudioQuota(1, 100))
+        val (a, b, c, local, nextLocal) = List(5) { id() }
+        listOf(a, b).forEach { store.save(it, ReplyAudio(16_000, bytes)) }
+        store.save(local, ReplyAudio(24_000, bytes, local = true))
+        assertNotNull(store.read(a))
+        val reopened = ReplyAudioStore(files.root, cloudQuota = AudioQuota(2, 100), localQuota = AudioQuota(1, 100))
+        reopened.save(c, ReplyAudio(16_000, bytes))
+        assertNull(reopened.read(b))
+        assertNotNull(reopened.read(a))
+        assertNotNull(reopened.read(local))
+        reopened.save(nextLocal, ReplyAudio(24_000, bytes, local = true))
+        assertNull(reopened.read(local))
+        assertTrue(reopened.contains(a))
+        assertTrue(reopened.contains(c))
+    }
+
+    @Test fun firstCompleteClipWinsEvenWhenAnotherEngineTriesToSave() {
+        val store = ReplyAudioStore(files.root)
+        val key = id()
+        store.save(key, ReplyAudio(24_000, bytes, original = false, local = true))
+        store.save(key, ReplyAudio(16_000, bytes.reversedArray()))
+        val kept = store.read(key)!!
+        assertTrue(kept.local)
+        assertFalse(kept.original)
+        assertArrayEquals(bytes, kept.pcm)
+        assertEquals(1, File(files.root, "reply-audio").listFiles()!!.size)
     }
 
     @Test fun truncatedOrUnknownClipIsACacheMiss() {
         val store = ReplyAudioStore(files.root)
         val id = id()
-        store.remember(id)
         store.save(id, ReplyAudio(16_000, bytes))
         val clip = File(files.root, "reply-audio").listFiles()!!.single()
         clip.writeBytes(clip.readBytes().dropLast(1).toByteArray())
@@ -66,24 +76,19 @@ class ReplyAudioStoreTest {
         assertNull(oversized.complete())
     }
 
-    @Test fun clipsOlderThanTheTtlArePrunedOnTheNextWrite() {
-        var tick = 1_000_000L
-        val store = ReplyAudioStore(files.root, now = { tick }, maxAgeMs = 60_000)
-        val old = id(); val fresh = id()
-        store.remember(old); store.save(old, ReplyAudio(16_000, bytes))
-        tick += 61_000
-        store.remember(fresh); store.save(fresh, ReplyAudio(16_000, bytes))
-        assertNull(store.read(old))
-        assertNotNull(store.read(fresh))
-    }
-
-    @Test fun oldestClipsAreEvictedWhenTotalBytesExceedTheCap() {
-        val store = ReplyAudioStore(files.root, maxAgeMs = Long.MAX_VALUE, maxTotalBytes = 40)
-        val ids = List(3) { id() } // Each file is 14 header bytes + 4 PCM bytes = 18.
-        ids.forEach { store.remember(it); store.save(it, ReplyAudio(16_000, bytes)) }
+    @Test fun oldEmptySlotsDontCountAndByteCapIsPerPool() {
+        val store = ReplyAudioStore(files.root, cloudQuota = AudioQuota(10, 40), localQuota = AudioQuota(10, 18))
+        val ids = List(3) { id() } // 14 header bytes + 4 PCM bytes per clip.
+        val local = id()
+        store.save(local, ReplyAudio(16_000, bytes, local = true))
+        val empty = File(files.root, "reply-audio/0000000000000000001-${id()}.pcm")
+        empty.createNewFile()
+        ids.forEach { store.save(it, ReplyAudio(16_000, bytes)) }
+        assertFalse(empty.exists())
         assertNull(store.read(ids[0]))
         assertNotNull(store.read(ids[1]))
         assertNotNull(store.read(ids[2]))
+        assertNotNull(store.read(local))
     }
 
     @Test fun silentFlagIsPersistedAndDefaultsToFalse() {
@@ -103,8 +108,8 @@ class ReplyAudioStoreTest {
     @Test fun clipEngineTagRoundTripsAndLegacyHeadersDefaultToCloud() {
         val store = ReplyAudioStore(files.root)
         val cloud = id(); val local = id()
-        store.remember(cloud); store.save(cloud, ReplyAudio(16_000, bytes))
-        store.remember(local); store.save(local, ReplyAudio(16_000, bytes, local = true))
+        store.save(cloud, ReplyAudio(16_000, bytes))
+        store.save(local, ReplyAudio(16_000, bytes, local = true))
         val reopened = ReplyAudioStore(files.root)
         assertFalse(reopened.read(cloud)!!.local)
         assertTrue(reopened.read(local)!!.local)
