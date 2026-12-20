@@ -227,7 +227,7 @@ class MainActivity : Activity() {
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
     }
 
-    private fun header(root: LinearLayout, title: String, back: String?, actions: List<Button>): TextView {
+    private fun header(root: LinearLayout, title: String, back: String?, actions: List<View>): TextView {
         val bar = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(8), 0, dp(8), 0); minimumHeight = dp(60) }
         if (back != null) bar.addView(actionsButton("‹ $back") { goBack() })
         val heading = label(title, if (back == null) 23f else 18f, bold = true).apply {
@@ -333,14 +333,26 @@ class MainActivity : Activity() {
         stickToBottom = y == null
         val root = column(chatBg)
         val top = column()
-        val muteButton = actionsButton(if (isMuted()) "已静音" else "静音") {}
-        muteButton.contentDescription = if (isMuted()) "解除静音" else "开启静音"
+        val muteButton = ImageButton(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+            val padding = dp(12)
+            setPadding(padding, padding, padding, padding)
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            background = RippleDrawable(ColorStateList.valueOf(0x22266864), rounded(Color.TRANSPARENT, 24), rounded(Color.WHITE, 24))
+        }
+        fun refreshMuteButton() = muteButton.apply {
+            val silent = isMuted()
+            setImageResource(if (silent) R.drawable.ic_speaker_muted else R.drawable.ic_replay_speaker)
+            imageTintList = ColorStateList.valueOf(if (silent) muted else accent)
+            contentDescription = if (silent) "已静音，点按开启自动朗读" else "自动朗读已开启，点按静音"
+            tooltipText = if (silent) "已静音" else "自动朗读已开启"
+        }
+        refreshMuteButton()
         muteButton.setOnClickListener {
             val next = !isMuted()
             uiPrefs.edit().putBoolean("muted", next).apply()
             if (next) autoSpeech?.cancel() // Keep the LLM reply and current input alive.
-            muteButton.text = if (next) "已静音" else "静音"
-            muteButton.contentDescription = if (next) "解除静音" else "开启静音"
+            refreshMuteButton()
             status.text = readyStatus()
         }
         sessionTitle = header(top, session.title, "会话", listOf(muteButton, actionsButton("复盘") { openReview() }))
@@ -1094,6 +1106,13 @@ class MainActivity : Activity() {
                 localTts = localTts, cloudTts = cloudReserved)
             val target = PreheatTarget(session.id, saved.id)
             render()
+            status.text = when {
+                isMuted() -> readyStatus()
+                playback?.isActive != true -> speechError ?: readyStatus()
+                firstAudio != null -> "搭子正在朗读…"
+                localTts -> "正在端侧合成…"
+                else -> "正在云端合成…"
+            }
             chunks.finish(::send)
             pipe.close()
             withContext(NonCancellable + Dispatchers.IO) {
