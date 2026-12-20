@@ -72,8 +72,30 @@ class OfflineVoiceSmoke : Instrumentation() {
                     total += pcm.size
                     pieces++
                 }
-                check(pieces == 2)
-                timings += "TTS: ${SystemClock.elapsedRealtime() - start} ms, $pieces sentences, $rate Hz, ${total * 500 / rate} ms audio"
+                check(pieces in 1..2)
+                timings += "TTS: ${SystemClock.elapsedRealtime() - start} ms, $pieces clips, $rate Hz, ${total * 500 / rate} ms audio"
+                fun shortReply() = Channel<String>(1).apply { trySend("Hi, 你好!"); close() }
+                val staged = ReplyAudioCapture()
+                engine.synthesize(shortReply()) { pcm, sampleRate -> staged.append(pcm, sampleRate) }
+                check(staged.complete(original = false, local = true)?.pcm?.isNotEmpty() == true)
+                val many = Channel<String>(3).apply { repeat(3) { trySend("This is a longer sentence to leave more than one group for the preheat engine.") }; close() }
+                var starts = 0
+                val yielded = runCatching { engine.synthesize(many, { _, _ -> }) { ++starts <= 2 } }.exceptionOrNull()
+                check(yielded is PreheatYielded) { "Expected preheat to yield before the next clip: $yielded" }
+                timings += "Single mixed-language clip and next-clip priority gate OK"
+                val dir = java.nio.file.Files.createTempDirectory(targetContext.cacheDir.toPath(), "preheat-smoke").toFile()
+                try {
+                    val queue = PreheatQueue(dir)
+                    (1..8).forEach { queue.advance(PreheatTarget("smoke", "$it")) }
+                    val reopened = PreheatQueue(dir)
+                    for (i in 8 downTo 4) {
+                        val target = PreheatTarget("smoke", "$i")
+                        check(reopened.first() == target)
+                        reopened.complete(target)
+                    }
+                    check(PreheatQueue(dir).first() == null)
+                    timings += "Bounded preheat persistence and reopen OK"
+                } finally { dir.deleteRecursively() }
                 result.putString("stream", "\n${timings.joinToString("\n")}\n")
             }
             finish(Activity.RESULT_OK, result)

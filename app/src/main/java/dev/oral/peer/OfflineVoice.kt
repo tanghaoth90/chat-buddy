@@ -78,9 +78,16 @@ internal class OfflineVoice(private val models: VoiceModels) {
         }
 
     suspend fun synthesize(sentences: ReceiveChannel<String>, pcm: suspend (ByteArray, Int) -> Unit) =
-        withContext(Dispatchers.Default) {
+        synthesize(sentences, pcm, null)
+
+    suspend fun synthesize(
+        sentences: ReceiveChannel<String>,
+        pcm: suspend (ByteArray, Int) -> Unit,
+        mayPreheat: (suspend () -> Boolean)?,
+    ): Unit = withContext(Dispatchers.Default) {
             val first = sentences.receiveCatching().getOrThrow() ?: return@withContext
             ttsLock.withLock {
+                if (mayPreheat?.invoke() == false) throw PreheatYielded()
                 val dir = models.requireReady(VoicePack.TTS).absolutePath
                 val initStart = System.nanoTime()
                 var handle = tts
@@ -111,6 +118,9 @@ internal class OfflineVoice(private val models: VoiceModels) {
                         var clipIndex = 0
                         try {
                             suspend fun render(text: String): Clip {
+                                // Never cancel an already-running native clip solely for priority.
+                                // Recheck before the next one so the interactive turn gets the lock.
+                                if (mayPreheat?.invoke() == false) throw PreheatYielded()
                                 val started = System.nanoTime()
                                 val audio = handle.generateWithCallback(
                                     text, sid = 0, speed = 0.95f, callback,

@@ -21,10 +21,12 @@ internal data class Turn(
     val role: String,
     val text: String,
     val id: String = UUID.randomUUID().toString(),
-    // True for text-mode turns: the reply is shown as text only and has no spoken audio cached.
+    // Automatic playback was suppressed; manual playback and local preheat remain possible.
     val silent: Boolean = false,
-    // Historical metadata only. A cache miss follows the currently selected engine.
+    // Historical metadata only. A cache miss follows the currently selected scene.
     val localTts: Boolean = false,
+    // Cloud synthesis was reserved for this reply: do not also auto-generate a local copy.
+    val cloudTts: Boolean = false,
 )
 internal class StageError(message: String) : IOException(message)
 
@@ -231,9 +233,14 @@ internal class Cloud {
         }
     }
 
-    suspend fun synthesize(voiceKey: String, sentences: ReceiveChannel<String>, consumePcm: suspend (ByteArray) -> Unit) {
+    suspend fun synthesize(
+        voiceKey: String, sentences: ReceiveChannel<String>, onStart: () -> Unit = {},
+        consumePcm: suspend (ByteArray) -> Unit,
+    ) {
         if (voiceKey.isBlank()) throw StageError("云端朗读需要语音 API Key")
         val first = sentences.receiveCatching().getOrThrow() ?: return
+        onStart()
+        Log.i("OralTts", "cloud synthesis started")
         // MediaCodec instances are single-threaded; pin all decoder calls to one worker.
         val decodeQueue = Dispatchers.IO.limitedParallelism(1)
         Socket("wss://voice.cn-beijing.volces.com/api/v3/text-to-speech/$ttsVoice/streaming-input", "TTS", voiceKey, UUID.randomUUID().toString()).use { ws ->

@@ -101,8 +101,11 @@ class ReplyAudioStoreTest {
     @Test fun localTtsFlagIsPersistedAndDefaultsToCloud() {
         val legacy = JSONObject().put("role", "assistant").put("text", "Hi")
         assertFalse(SessionStore.readTurn(legacy, "s", 0).localTts)
+        assertTrue(SessionStore.readTurn(legacy, "s", 0).cloudTts)
+        assertFalse(SessionStore.readTurn(JSONObject(legacy.toString()).put("cloudTts", false), "s", 0).cloudTts)
         val local = json("role" to "assistant", "text" to "Hi", "id" to id()).apply { put("localTts", true) }
         assertTrue(SessionStore.readTurn(local, "s", 0).localTts)
+        assertFalse(SessionStore.readTurn(local, "s", 0).cloudTts)
     }
 
     @Test fun clipEngineTagRoundTripsAndLegacyHeadersDefaultToCloud() {

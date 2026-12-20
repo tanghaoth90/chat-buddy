@@ -3,6 +3,10 @@ package dev.oral.peer
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.PorterDuff
@@ -11,7 +15,10 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.content.res.ColorStateList
+import android.os.BatteryManager
 import android.os.Bundle
+import android.os.PowerManager
+import android.util.Log
 import android.os.SystemClock
 import android.text.InputType
 import android.text.SpannableStringBuilder
@@ -58,6 +65,76 @@ class MainActivity : Activity() {
     private var replayId: String? = null
     private var replayButton: ImageButton? = null
     private val replyAudio by lazy { ReplyAudioStore(filesDir) }
+    private val preheatQueue by lazy { PreheatQueue(filesDir) }
+    private var preheatJob: Job? = null
+    private var autoSpeech: Job? = null
+    private val power by lazy { getSystemService(PowerManager::class.java) }
+    private val battery by lazy { getSystemService(BatteryManager::class.java) }
+    private val powerChanges = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) { kickPreheat() }
+    }
+
+    private fun mayPreheat(): Boolean = canPreheat(lifecycleVisible, power.isInteractive,
+        power.isPowerSaveMode, battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)) &&
+        active?.isActive != true && voiceJob?.isActive != true && voiceModels.ready(VoicePack.TTS)
+
+    private fun kickPreheat() {
+        if (!lifecycleVisible || preheatJob?.isActive == true) return
+        preheatJob = scope.launch {
+            try { drainPreheat() }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) { Log.w("OralTts", "preheat paused: ${e.javaClass.simpleName}") }
+        }
+    }
+
+    private suspend fun drainPreheat() {
+        delay(250) // Let immediate user actions claim the foreground first.
+        while (mayPreheat()) {
+            val generationAtStart = generation
+            val work = withContext(Dispatchers.IO) {
+                val target = preheatQueue.first() ?: return@withContext null
+                val turn = if (replyAudio.contains(target.turnId)) null else runCatching {
+                    store.load(target.sessionId).turns.firstOrNull { it.role == "assistant" && it.id == target.turnId }
+                }.getOrNull()
+                target to turn
+            } ?: break
+            if (!mayPreheat()) break
+            if (generation != generationAtStart) continue
+            val (target, turn) = work
+            if (turn != null && !turn.cloudTts) {
+                val capture = ReplyAudioCapture()
+                val sentences = sentencesFor(turn.text)
+                try {
+                    Log.i("OralTts", "preheat start")
+                    offlineVoice.synthesize(sentences, { pcm, rate -> capture.append(pcm, rate) }) {
+                        withContext(Dispatchers.Main.immediate) { mayPreheat() && generation == generationAtStart }
+                    }
+                    withContext(Dispatchers.IO) {
+                        capture.complete(original = false, local = true)?.let { replyAudio.save(turn.id, it) }
+                    }
+                    Log.i("OralTts", "preheat finished")
+                } catch (_: PreheatYielded) {
+                    Log.i("OralTts", "preheat yielded to foreground or power gate")
+                    continue // Keep the task; the loop checks the gate before starting any more work.
+                } catch (e: CancellationException) { throw e }
+                catch (e: java.io.IOException) { if (e !is StageError) throw e else Log.w("OralTts", "preheat could not synthesize") }
+                catch (e: Exception) { Log.w("OralTts", "preheat skipped: ${e.javaClass.simpleName}") }
+                finally { sentences.cancel() }
+            }
+            withContext(Dispatchers.IO) { preheatQueue.complete(target) }
+        }
+    }
+
+    private fun launchInteractive(block: suspend CoroutineScope.() -> Unit) {
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try { block() } finally {
+                if (active === coroutineContext[Job]) active = null
+                kickPreheat()
+            }
+        }
+        active = job
+        job.start()
+    }
     private var generation = 0
     private val cloud by lazy { Cloud() }
     private val apiStore by lazy { ApiSettingsStore(filesDir) }
@@ -70,23 +147,35 @@ class MainActivity : Activity() {
     private val voiceModels by lazy { VoiceModels(filesDir) }
     private val offlineVoice by lazy { OfflineVoice(voiceModels) }
     private var voiceJob: Job? = null
-    private fun local(pack: VoicePack) = voicePrefs.getBoolean(pack.folder, false)
-    private fun speakReplies() = uiPrefs.getBoolean("speakReplies", true)
-    private fun voiceMode() = "识别：${if (local(VoicePack.ASR)) "端侧" else "云端"} · 朗读：${if (local(VoicePack.TTS)) "端侧" else "云端"}"
+    private fun localAsr() = voicePrefs.getBoolean(VoicePack.ASR.folder, false)
+    private fun scene() = TtsScene.resolve(uiPrefs.getString("ttsScene", null), null)
+    private fun isMuted() = uiPrefs.getBoolean("muted", false)
+    private fun voiceMode() = "${scene().label}${if (isMuted()) " · 已静音" else ""}"
+    private fun migrateSpeechPrefs() {
+        val editor = uiPrefs.edit()
+        if (!uiPrefs.contains("ttsScene")) {
+            val key = VoicePack.TTS.folder
+            val legacyLocal = (voicePrefs.all[key] as? Boolean)
+            editor.putString("ttsScene", TtsScene.resolve(null, legacyLocal).key)
+        }
+        if (!uiPrefs.contains("muted")) editor.putBoolean("muted", !uiPrefs.getBoolean("speakReplies", true))
+        editor.apply()
+    }
     private fun readyStatus(): String {
         val settings = apiSettings ?: return "暂时读不到 API 配置，原配置未改动"
         val source = settings.source
         if (settings.key(source.credential).isBlank()) return "先配置${source.credential.label}，再按住说话"
-        val cloudVoiceNeeded = if (speakReplies()) VoicePack.entries.any { !local(it) } else !local(VoicePack.ASR)
+        val cloudVoiceNeeded = (!textMode && !localAsr()) || scene().route(isMuted()) == SpeechRoute.CLOUD
         if (cloudVoiceNeeded && settings.key(ApiCredential.VOICE).isBlank()) return "使用云端语音时，请先配置语音 API Key"
-        val base = "${source.label} · ${voiceMode()}"
-        return if (speakReplies()) base else "$base · 语音回复关"
+        return "${source.label} · ${voiceMode()}"
     }
     private var stickToBottom = true
     private var followScheduled = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        migrateSpeechPrefs()
+        textMode = uiPrefs.getBoolean("textMode", false)
         apiSettings = runCatching { apiStore.load() }.getOrNull()
         store = SessionStore(filesDir).also { it.migrateLegacy() }
         reviews = ReviewStore(filesDir)
@@ -244,7 +333,17 @@ class MainActivity : Activity() {
         stickToBottom = y == null
         val root = column(chatBg)
         val top = column()
-        sessionTitle = header(top, session.title, "会话", listOf(actionsButton("复盘") { openReview() }))
+        val muteButton = actionsButton(if (isMuted()) "已静音" else "静音") {}
+        muteButton.contentDescription = if (isMuted()) "解除静音" else "开启静音"
+        muteButton.setOnClickListener {
+            val next = !isMuted()
+            uiPrefs.edit().putBoolean("muted", next).apply()
+            if (next) autoSpeech?.cancel() // Keep the LLM reply and current input alive.
+            muteButton.text = if (next) "已静音" else "静音"
+            muteButton.contentDescription = if (next) "解除静音" else "开启静音"
+            status.text = readyStatus()
+        }
+        sessionTitle = header(top, session.title, "会话", listOf(muteButton, actionsButton("复盘") { openReview() }))
         root.addView(top)
         val content = column(chatBg).apply { setPadding(dp(14), dp(14), dp(14), dp(12)) }
         dialogue = column(chatBg)
@@ -293,7 +392,7 @@ class MainActivity : Activity() {
         controls.addView(talk, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(8) })
         val textPanel = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
         val input = EditText(this).apply {
-            hint = "打字发消息，搭子只回文字"
+            hint = "打字发消息"
             textSize = 16f
             minHeight = dp(46); minimumHeight = dp(46)
             background = rounded(Color.WHITE, 12).apply { setStroke(dp(1), Color.rgb(202, 219, 216)) }
@@ -373,15 +472,8 @@ class MainActivity : Activity() {
             body.addView(content, LinearLayout.LayoutParams(-1, -2)); line(body)
         }
         row("语言模型来源", "当前：${apiSettings?.source?.label ?: "不可用"} · 用于接话和复盘") { configureSource() }
-        row("语音引擎", voiceMode()) { configureVoice() }
-        row(
-            "语音回复（全局）",
-            if (speakReplies()) "已开启 · 说话后搭子朗读回复，消耗 TTS"
-            else "已关闭 · 说话也只回文字，不调用朗读、不缓存语音，点小喇叭仍可手动重听",
-        ) {
-            uiPrefs.edit().putBoolean("speakReplies", !speakReplies()).apply()
-            configure()
-        }
+        row("练习场景", scene().label) { configureScene() }
+        row("识别与离线模型", "识别：${if (localAsr()) "端侧" else "云端"} · 管理离线模型") { configureVoice() }
         body.addView(label("API KEY", 12f, accent, true).apply { setPadding(dp(6), dp(14), 0, 0) })
         ApiCredential.entries.forEach { credential ->
             val settings = apiSettings
@@ -432,30 +524,44 @@ class MainActivity : Activity() {
         }
         .onFailure { Toast.makeText(this, "未能确认配置已保存，请稍后重试。", Toast.LENGTH_LONG).show() }.isSuccess
 
+    private fun configureScene() {
+        val scenes = TtsScene.entries
+        AlertDialog.Builder(this).setTitle("练习场景")
+            .setSingleChoiceItems(arrayOf("日常练习 · 端侧朗读", "流畅交流 · 非静音时使用云端朗读"), scenes.indexOf(scene())) { dialog, position ->
+                uiPrefs.edit().putString("ttsScene", scenes[position].key).apply()
+                dialog.dismiss()
+                configure()
+            }
+            .setNegativeButton("返回") { _, _ -> configure() }.show()
+    }
+
     private fun configureVoice() {
         val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(22), dp(8), dp(22), 0) }
-        val note = TextView(this).apply { text = "识别和朗读可以独立切换。对话仍需联网，识别结果会以文字发给当前选中的语言模型服务。" }
+        val note = TextView(this).apply { text = "识别可独立切换。离线朗读模型用于日常练习和预热；对话仍需联网。" }
         body.addView(note)
         val buttons = VoicePack.entries.associateWith { pack ->
             Button(this).apply { isAllCaps = false; body.addView(this) }
         }
         fun refresh() = buttons.forEach { (pack, button) ->
-            val mode = if (local(pack)) "端侧" else "云端"
             val task = voiceJob?.isActive == true
-            button.isEnabled = !task
-            button.text = if (voiceModels.ready(pack)) "${pack.label} · 当前 $mode，点击切换"
-                else "下载${pack.label}模型（${pack.size}）"
+            val ready = voiceModels.ready(pack)
+            button.isEnabled = !task && (pack == VoicePack.ASR || !ready)
+            button.text = when {
+                !ready -> "下载${pack.label}模型（${pack.size}）"
+                pack == VoicePack.TTS -> "${pack.label}模型已就绪"
+                else -> "${pack.label} · 当前 ${if (localAsr()) "端侧" else "云端"}，点击切换"
+            }
         }
         val stopDownload = Button(this).apply {
             text = "取消下载"; visibility = View.GONE
             setOnClickListener { voiceJob?.cancel() }
         }
         body.addView(stopDownload)
-        val dialog = AlertDialog.Builder(this).setTitle("语音引擎").setView(body)
+        val dialog = AlertDialog.Builder(this).setTitle("识别与离线模型").setView(body)
             .setNegativeButton("关闭", null).create()
         buttons.forEach { (pack, button) -> button.setOnClickListener {
             if (voiceModels.ready(pack)) {
-                voicePrefs.edit().putBoolean(pack.folder, !local(pack)).apply()
+                if (pack == VoicePack.ASR) voicePrefs.edit().putBoolean(pack.folder, !localAsr()).apply()
                 if (page == Page.CHAT) status.text = readyStatus()
                 refresh()
             } else if (voiceJob?.isActive != true) {
@@ -554,9 +660,9 @@ class MainActivity : Activity() {
         runCatching { store.save(session) }.onFailure { Toast.makeText(this, "会话暂时保存失败", Toast.LENGTH_SHORT).show() }
     }
 
-    private fun addTurn(role: String, text: String, silent: Boolean = false, localTts: Boolean = false): Turn {
+    private fun addTurn(role: String, text: String, silent: Boolean = false, localTts: Boolean = false, cloudTts: Boolean = false): Turn {
         val hadUser = history.any { it.role == "user" }
-        val turn = Turn(role, text, silent = silent, localTts = localTts)
+        val turn = Turn(role, text, silent = silent, localTts = localTts, cloudTts = cloudTts)
         history.add(turn)
         if (history.size > SESSION_TURN_LIMIT) history.removeAt(0)
         if (role == "user" && !hadUser) {
@@ -687,6 +793,7 @@ class MainActivity : Activity() {
     private fun reset(message: String) {
         generation++
         active?.cancel(); active = null
+        kickPreheat()
         replayId = null
         retrySignal = null
         mic = null; speaker?.close(); speaker = null
@@ -695,9 +802,19 @@ class MainActivity : Activity() {
             talk.text = "按住说话"; status.text = message; render()
         }
     }
-    private suspend fun speakReplies(localTts: Boolean, voiceKey: String, sentences: Channel<String>, play: suspend (ByteArray, Int) -> Unit) {
+    private suspend fun speakReplay(localTts: Boolean, voiceKey: String, sentences: Channel<String>, play: suspend (ByteArray, Int) -> Unit) {
         if (localTts) offlineVoice.synthesize(sentences, play)
-        else cloud.synthesize(voiceKey, sentences) { play(it, 16_000) }
+        else cloud.synthesize(voiceKey, sentences, onStart = {
+            if (scene().route(isMuted(), manual = true) != SpeechRoute.CLOUD) {
+                throw StageError("朗读设置已变更 · 请再点一次重听")
+            }
+        }) { play(it, 16_000) }
+    }
+
+    private fun sentencesFor(text: String): Channel<String> {
+        val pieces = mutableListOf<String>()
+        SentenceBuffer().apply { push(text, pieces::add); finish(pieces::add) }
+        return Channel<String>(pieces.size).apply { pieces.forEach { trySend(it) }; close() }
     }
 
     private fun replay(turn: Turn, button: ImageButton) {
@@ -709,9 +826,11 @@ class MainActivity : Activity() {
         button.setImageResource(R.drawable.ic_replay_stop)
         button.contentDescription = "停止重听"
         val token = generation
-        val localEngineNow = local(VoicePack.TTS)
+        val localEngineNow = scene().route(isMuted(), manual = true) == SpeechRoute.LOCAL
         val voiceKey = apiSettings?.key(ApiCredential.VOICE).orEmpty()
-        active = scope.launch {
+        val clicked = PreheatTarget(session.id, turn.id)
+        val neighbors = nearbyReplies(history, turn.id).filterNot { it.cloudTts }.map { PreheatTarget(session.id, it.id) }
+        launchInteractive {
             var track: PcmSpeaker? = null
             try {
                 val clip = withContext(Dispatchers.IO) { replyAudio.read(turn.id) }
@@ -731,14 +850,13 @@ class MainActivity : Activity() {
                     s.write(pcm)
                 }
                 if (clip != null) play(clip.pcm, clip.rate) else {
+                    withContext(Dispatchers.IO) {
+                        runCatching { preheatQueue.promote(clicked, neighbors.filterNot { replyAudio.contains(it.turnId) }) }
+                    }
                     if (!resynthLocal && voiceKey.isBlank()) throw StageError("没有音频缓存 · 请先配置云端语音 API Key")
                     status.text = if (resynthLocal) "正在端侧合成…" else "正在云端合成…"
-                    val pieces = mutableListOf<String>()
-                    SentenceBuffer().apply { push(turn.text, pieces::add); finish(pieces::add) }
-                    val sentences = Channel<String>(pieces.size).apply {
-                        pieces.forEach { trySend(it) }; close()
-                    }
-                    try { speakReplies(resynthLocal, voiceKey, sentences, ::play) } finally { sentences.cancel() }
+                    val sentences = sentencesFor(turn.text)
+                    try { speakReplay(resynthLocal, voiceKey, sentences, ::play) } finally { sentences.cancel() }
                 }
                 track?.drain()
                 if (capture != null) saveReplyAudio(turn.id, capture, original = false, local = resynthLocal)
@@ -773,8 +891,6 @@ class MainActivity : Activity() {
         }
     }
 
-    // Text-mode turn: no ASR, no TTS. The reply stays on screen as text and gets no audio
-    // cache entry. Tapping its speaker later synthesizes on demand (see replay).
     private fun sendText(input: EditText) {
         val content = input.text.toString().trim()
         // A new message interrupts any in-flight reply; the reset() below cancels the old job.
@@ -789,10 +905,10 @@ class MainActivity : Activity() {
         addTurn("user", content); render()
         input.setText("")
         status.text = "搭子在想怎么接话…"
-        active = scope.launch {
+        launchInteractive {
             try {
-                textOnlyReply(source, llmKey, token)
-                if (token == generation) status.text = readyStatus()
+                respond(source, llmKey, settings.key(ApiCredential.VOICE), token, SystemClock.elapsedRealtime())
+                if (token == generation && status.text == "搭子在想怎么接话…") status.text = readyStatus()
             } catch (_: TimeoutCancellationException) {
                 if (token == generation) status.text = "模型请求超时，可再试一次"
             } catch (e: CancellationException) { throw e }
@@ -804,18 +920,6 @@ class MainActivity : Activity() {
         }
     }
 
-    // Shared by text input and by voice input while the global spoken-reply switch is off:
-    // stream the LLM reply as on-screen text only, mark the turn silent, never call TTS.
-    private suspend fun textOnlyReply(source: LlmSource, llmKey: String, token: Int) = coroutineScope {
-        val all = StringBuilder()
-        val reply = cloud.reply(source, llmKey, history.toList()) { delta ->
-            all.append(delta)
-            launch { if (token == generation) { previewReply = all.toString(); render() } }
-        }
-        if (token != generation) return@coroutineScope
-        previewReply = ""
-        addTurn("assistant", reply, silent = true); render()
-    }
     private fun begin() {
         if (replayId != null) reset(readyStatus())
         val settings = apiSettings ?: run { showConfigReadError(); return }
@@ -823,13 +927,9 @@ class MainActivity : Activity() {
         val llmKey = settings.key(source.credential)
         val voiceKey = settings.key(ApiCredential.VOICE)
         if (llmKey.isBlank()) { configureKey(source.credential); return }
-        val localAsr = local(VoicePack.ASR)
-        val localTts = local(VoicePack.TTS)
-        val voiceRequired = if (speakReplies()) !localAsr || !localTts else !localAsr
-        if (voiceRequired && voiceKey.isBlank()) { configureKey(ApiCredential.VOICE); return }
-        val requiredPacks = if (speakReplies()) VoicePack.entries.toList() else listOf(VoicePack.ASR)
-        val unavailable = requiredPacks.firstOrNull { local(it) && !voiceModels.ready(it) }
-        if (unavailable != null) { status.text = "${unavailable.label}模型未就绪 · 请到配置准备"; return }
+        val localAsr = localAsr()
+        if (!localAsr && voiceKey.isBlank()) { configureKey(ApiCredential.VOICE); return }
+        if (localAsr && !voiceModels.ready(VoicePack.ASR)) { status.text = "识别模型未就绪 · 请到配置准备"; return }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 20)
             return
@@ -840,7 +940,7 @@ class MainActivity : Activity() {
         val capture = Mic().also { mic = it }
         val userStarted = SystemClock.elapsedRealtime()
         talk.text = "松手发送"
-        active = scope.launch {
+        launchInteractive {
             try {
                 val transcript = coroutineScope {
                     val recording = launch { capture.capture() }
@@ -850,19 +950,16 @@ class MainActivity : Activity() {
                         }
                     } finally { recording.cancel() }
                 }.trim()
-                if (turnId != generation) return@launch
+                if (turnId != generation) return@launchInteractive
                 mic = null
                 previewUser = ""
-                if (transcript.isBlank()) { status.text = "没听到可识别内容，再试一次"; render(); return@launch }
+                if (transcript.isBlank()) { status.text = "没听到可识别内容，再试一次"; render(); return@launchInteractive }
                 addTurn("user", transcript); render()
                 status.text = "搭子在想怎么接话…"; talk.text = "按住说话（可打断）"
-                if (speakReplies()) {
-                    val elapsed = respond(source, llmKey, voiceKey, turnId, userStarted, localTts)
-                    if (turnId == generation) status.text = if (elapsed != null) "${voiceMode()} · 首段音频 ${elapsed} ms（从开录算）" else readyStatus()
-                } else {
-                    textOnlyReply(source, llmKey, turnId)
-                    if (turnId == generation) status.text = readyStatus()
-                }
+                val elapsed = respond(source, llmKey, voiceKey, turnId, userStarted)
+                if (turnId == generation && !isMuted() && elapsed != null) {
+                    status.text = "${voiceMode()} · 首段音频 ${elapsed} ms（从开录算）"
+                } else if (turnId == generation && status.text == "搭子在想怎么接话…") status.text = readyStatus()
             } catch (_: TimeoutCancellationException) { if (turnId == generation) status.text = "语音或模型请求超时，可再试一次" }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) { if (turnId == generation) status.text = (e as? StageError)?.message ?: "本轮失败（${e.javaClass.simpleName}）" }
@@ -931,51 +1028,93 @@ class MainActivity : Activity() {
         }
     }
 
-    private suspend fun respond(source: LlmSource, llmKey: String, voiceKey: String, turnId: Int, userStarted: Long, localTts: Boolean): Long? = coroutineScope {
-        val pipe = Channel<String>(16)
+    private suspend fun respond(source: LlmSource, llmKey: String, voiceKey: String, turnId: Int, userStarted: Long): Long? = coroutineScope {
+        val route = scene().route(isMuted())
+        val localTts = route == SpeechRoute.LOCAL
+        val unavailable = when {
+            localTts && !voiceModels.ready(VoicePack.TTS) -> "朗读模型未就绪 · 可在配置里下载"
+            route == SpeechRoute.CLOUD && voiceKey.isBlank() -> "云端朗读未配置语音 API Key"
+            else -> null
+        }
+        val pipe = Channel<String>(Channel.UNLIMITED)
         val chunks = SentenceBuffer()
         val all = StringBuilder()
         val ui = this
         var firstAudio: Long? = null
+        var cloudStarted = false
+        var speechError = unavailable
         val capture = ReplyAudioCapture()
-        val playback = async {
+        val playback = if (route == SpeechRoute.SILENT || unavailable != null) null else async {
             var track: PcmSpeaker? = null
             try {
                 suspend fun play(pcm: ByteArray, rate: Int) = withContext(Dispatchers.Main.immediate) {
-                    if (turnId != generation) throw CancellationException()
+                    ensureActive()
+                    if (turnId != generation || isMuted()) throw CancellationException()
                     val s = track ?: PcmSpeaker(rate).also { track = it; speaker = it }
                     if (firstAudio == null) {
                         firstAudio = SystemClock.elapsedRealtime() - userStarted
-                        status.text = if (localTts) "端侧朗读中 · 按住可打断" else "搭子在说 · 按住可打断"
+                        status.text = "搭子正在朗读…"
                     }
                     capture.append(pcm, rate)
                     s.write(pcm)
                 }
-                speakReplies(localTts, voiceKey, pipe, ::play)
+                if (localTts) offlineVoice.synthesize(pipe, ::play)
+                else cloud.synthesize(voiceKey, pipe, onStart = {
+                    ensureActive()
+                    if (isMuted() || turnId != generation) throw CancellationException()
+                    cloudStarted = true
+                }) { play(it, 16_000) }
                 track?.drain()
+                true
+            } catch (e: TimeoutCancellationException) {
+                speechError = "朗读超时 · 可点小喇叭重听"; false
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                speechError = (e as? StageError)?.message ?: "朗读暂时失败 · 可点小喇叭重听"; false
             } finally {
                 track?.close()
                 if (speaker === track) speaker = null
             }
         }
-        fun send(sentence: String) { if (pipe.trySend(sentence).isFailure) throw StageError("合成句子缓冲已满") }
-        var committed = false // Only accessed on the main dispatcher.
+        autoSpeech = playback
+        fun send(sentence: String) { if (playback?.isActive == true) pipe.trySend(sentence) }
+        var committed = false
         try {
             val reply = cloud.reply(source, llmKey, history.toList()) { delta ->
                 val text = all.append(delta).toString()
                 ui.launch { if (turnId == generation && !committed) { previewReply = text; render() } }
                 chunks.push(delta, ::send)
             }
-            val saved = if (turnId == generation) {
-                committed = true; previewReply = ""
-                addTurn("assistant", reply, localTts = localTts).also { render() }
-            } else return@coroutineScope null
+            if (turnId != generation) return@coroutineScope null
+            committed = true; previewReply = ""
+            // For a cloud pipeline still active, the final sentence may start the request after
+            // committing this turn. Reserve that route now so it is never also queued locally.
+            val cloudReserved = cloudStarted || (route == SpeechRoute.CLOUD && playback?.isActive == true)
+            val saved = addTurn("assistant", reply, silent = route == SpeechRoute.SILENT || isMuted(),
+                localTts = localTts, cloudTts = cloudReserved)
+            val target = PreheatTarget(session.id, saved.id)
+            render()
             chunks.finish(::send)
             pipe.close()
-            playback.await()
-            saveReplyAudio(saved.id, capture, local = localTts)
-            firstAudio
-        } finally { pipe.cancel(); playback.cancel() }
+            withContext(NonCancellable + Dispatchers.IO) {
+                runCatching { preheatQueue.advance(target.takeUnless { cloudReserved }) }
+            }
+            val played = try { playback?.await() == true } catch (e: CancellationException) {
+                ensureActive() // The mute switch cancels only speech; a new turn cancels both.
+                false
+            }
+            if (played) {
+                saveReplyAudio(saved.id, capture, local = localTts)
+                if (withContext(Dispatchers.IO) { replyAudio.contains(saved.id) }) {
+                    withContext(Dispatchers.IO) { runCatching { preheatQueue.complete(target) } }
+                }
+            }
+            if (turnId == generation) status.text = speechError?.takeUnless { isMuted() } ?: readyStatus()
+            if (played) firstAudio else null
+        } finally {
+            pipe.cancel(); playback?.cancel()
+            if (autoSpeech === playback) autoSpeech = null
+        }
     }
 
     private var reviewJob: Job? = null
@@ -1084,9 +1223,19 @@ class MainActivity : Activity() {
     override fun onStart() {
         super.onStart()
         lifecycleVisible = true
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_BATTERY_CHANGED)
+            addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 33) registerReceiver(powerChanges, filter, Context.RECEIVER_NOT_EXPORTED)
+        else registerReceiver(powerChanges, filter)
+        kickPreheat()
     }
     override fun onStop() {
         lifecycleVisible = false
+        unregisterReceiver(powerChanges)
         keyCheckJob?.cancel()
         voiceJob?.cancel()
         reset(readyStatus())

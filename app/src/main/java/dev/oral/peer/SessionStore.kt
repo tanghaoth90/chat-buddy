@@ -104,6 +104,7 @@ internal class SessionStore(dataDir: File) {
             val row = json("role" to it.role, "text" to it.text, "id" to it.id)
             if (it.silent) row.put("silent", true)
             if (it.localTts) row.put("localTts", true)
+            if (it.role == "assistant") row.put("cloudTts", it.cloudTts)
             rows.put(row)
         }
         val obj = json(
@@ -134,6 +135,7 @@ internal class SessionStore(dataDir: File) {
                 role, text, id,
                 row.optBoolean("silent", false),
                 row.optBoolean("localTts", false),
+                row.optBoolean("cloudTts", role == "assistant" && !row.optBoolean("silent", false) && !row.optBoolean("localTts", false)),
             )
         }
 
