@@ -63,7 +63,9 @@ class MainActivity : Activity() {
     private var retrySignal: CompletableDeferred<Unit>? = null
     private var speaker: PcmSpeaker? = null
     private var replayId: String? = null
-    private var replayButton: ImageButton? = null
+    private val audioStates = mutableMapOf<String, AudioActionState>()
+    private val audioButtons = mutableMapOf<String, AudioActionButton>()
+    private val actualLocalAudio = mutableMapOf<String, Boolean>()
     private val replyAudio by lazy { ReplyAudioStore(filesDir) }
     private val preheatQueue by lazy { PreheatQueue(filesDir) }
     private var preheatJob: Job? = null
@@ -191,6 +193,7 @@ class MainActivity : Activity() {
     private val ink = Color.rgb(21, 42, 40)
     private val muted = Color.rgb(83, 111, 108)
     private val accent = Color.rgb(17, 108, 103)
+    private val cloudBubble = Color.rgb(226, 239, 253)
     private val chatBg = Color.rgb(241, 247, 246)
     private var listIndex = 0
     private var listTop = 0
@@ -694,8 +697,16 @@ class MainActivity : Activity() {
         if (!user) row.addView(avatar(30).apply {
             layoutParams = LinearLayout.LayoutParams(dp(30), dp(30)).apply { marginEnd = dp(8); topMargin = dp(2) }
         })
+        val cloudBubbleForTurn = !user && turn != null && showsCloudBubble(turn, actualLocalAudio[turn.id])
         val card = column().apply {
-            background = rounded(if (user) Color.rgb(210, 239, 231) else Color.WHITE, 16)
+            background = rounded(
+                when {
+                    user -> Color.rgb(210, 239, 231)
+                    cloudBubbleForTurn -> cloudBubble
+                    else -> Color.WHITE
+                },
+                16,
+            )
             setPadding(dp(13), dp(9), dp(13), dp(9))
         }
         if (caption != null) card.addView(label(caption, 12f, accent, true).apply { setPadding(0, 0, 0, dp(3)) })
@@ -709,7 +720,11 @@ class MainActivity : Activity() {
         card.addView(message, LinearLayout.LayoutParams(-2, -2))
         row.addView(card, LinearLayout.LayoutParams(-2, -2))
         if (!draft && turn?.role == "assistant") {
-            row.addView(replayIconButton(turn), LinearLayout.LayoutParams(dp(34), dp(34)).apply {
+            val action = AudioActionButton(this)
+            audioButtons[turn.id] = action
+            action.bind(audioStates[turn.id])
+            action.setOnClickListener { onAudioAction(turn) }
+            row.addView(action, LinearLayout.LayoutParams(dp(34), dp(34)).apply {
                 marginStart = dp(8)
                 gravity = Gravity.CENTER_VERTICAL
             })
@@ -717,25 +732,24 @@ class MainActivity : Activity() {
         return row to message
     }
 
-    private fun replayIconButton(turn: Turn): ImageButton {
-        val size = dp(34)
-        return ImageButton(this).apply {
-            setImageResource(R.drawable.ic_replay_speaker)
-            colorFilter = PorterDuffColorFilter(accent, PorterDuff.Mode.SRC_IN)
-            scaleType = ImageView.ScaleType.CENTER_INSIDE
-            val padding = dp(8)
-            setPadding(padding, padding, padding, padding)
-            stateListAnimator = null
-            isClickable = true
-            contentDescription = "重听搭子的这条回复"
-            val base = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.rgb(233, 244, 241))
-            }
-            val mask = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.WHITE) }
-            background = RippleDrawable(ColorStateList.valueOf(0x33266864), base, mask)
-            layoutParams = LinearLayout.LayoutParams(size, size)
-            setOnClickListener { replay(turn, this) }
+    private fun onAudioAction(turn: Turn) {
+        if (replayId == turn.id || audioStates[turn.id] != null) reset("已停止播放")
+        else replay(turn)
+    }
+
+    private fun setAudioState(turnId: String, state: AudioActionState?) {
+        if (state == null) audioStates.remove(turnId) else audioStates[turnId] = state
+        audioButtons[turnId]?.bind(state)
+    }
+
+    private fun syncTurnAudioSource(turn: Turn, local: Boolean) {
+        actualLocalAudio[turn.id] = local
+        val index = history.indexOfFirst { it.id == turn.id }
+        if (index >= 0 && history[index].cloudTts == local) {
+            history[index] = history[index].copy(cloudTts = !local)
+            persist()
+            dialogueDirty = true
+            if (page == Page.CHAT) render()
         }
     }
 
@@ -743,6 +757,7 @@ class MainActivity : Activity() {
         if (page != Page.CHAT) return
         if (dialogueDirty) {
             dialogueDirty = false
+            audioButtons.clear()
             dialogue.removeAllViews()
             if (history.isEmpty()) {
                 dialogue.addView(label("想不起来的词，可以夹中文。", 14f, muted).apply {
@@ -807,6 +822,8 @@ class MainActivity : Activity() {
         active?.cancel(); active = null
         kickPreheat()
         replayId = null
+        audioStates.clear()
+        audioButtons.values.forEach { it.bind(null) }
         retrySignal = null
         mic = null; speaker?.close(); speaker = null
         previewUser = ""; previewReply = ""
@@ -829,24 +846,24 @@ class MainActivity : Activity() {
         return Channel<String>(pieces.size).apply { pieces.forEach { trySend(it) }; close() }
     }
 
-    private fun replay(turn: Turn, button: ImageButton) {
+    private fun replay(turn: Turn) {
         if (page != Page.CHAT || turn.role != "assistant") return
-        if (replayId == turn.id) { reset("已停止重听"); return }
         reset("正在准备重听…")
-        replayId = turn.id
-        replayButton = button
-        button.setImageResource(R.drawable.ic_replay_stop)
-        button.contentDescription = "停止重听"
         val token = generation
-        val localEngineNow = scene().route(isMuted(), manual = true) == SpeechRoute.LOCAL
+        replayId = turn.id
+        val manualLocal = scene().route(isMuted(), manual = true) == SpeechRoute.LOCAL
         val voiceKey = apiSettings?.key(ApiCredential.VOICE).orEmpty()
         val clicked = PreheatTarget(session.id, turn.id)
         val neighbors = nearbyReplies(history, turn.id).filterNot { it.cloudTts }.map { PreheatTarget(session.id, it.id) }
+        setAudioState(turn.id, AudioActionState(AudioActionPhase.LOADING, cloud = !manualLocal))
         launchInteractive {
             var track: PcmSpeaker? = null
+            var generatedBytes = 0
+            var audioRate = 0
             try {
                 val clip = withContext(Dispatchers.IO) { replyAudio.read(turn.id) }
-                val resynthLocal = localEngineNow
+                if (token != generation) throw CancellationException()
+                val resynthLocal = manualLocal
                 val capture = if (clip == null) ReplyAudioCapture() else null
                 suspend fun play(pcm: ByteArray, rate: Int) = withContext(Dispatchers.Main.immediate) {
                     if (token != generation) throw CancellationException()
@@ -858,20 +875,45 @@ class MainActivity : Activity() {
                             else -> "正在重听缓存音频"
                         }
                     }
-                    capture?.append(pcm, rate)
+                    capture?.let {
+                        it.append(pcm, rate)
+                        generatedBytes += pcm.size
+                        audioRate = rate
+                        setAudioState(
+                            turn.id,
+                            AudioActionState(
+                                AudioActionPhase.SYNTHESIZING,
+                                AudioProgress.fraction(turn.text, generatedBytes, audioRate),
+                                cloud = !resynthLocal,
+                            ),
+                        )
+                    }
                     s.write(pcm)
                 }
-                if (clip != null) play(clip.pcm, clip.rate) else {
+                if (clip != null) {
+                    actualLocalAudio[turn.id] = clip.local
+                    syncTurnAudioSource(turn, clip.local)
+                    setAudioState(turn.id, AudioActionState(AudioActionPhase.PLAYING, cloud = !clip.local))
+                    play(clip.pcm, clip.rate)
+                } else {
                     withContext(Dispatchers.IO) {
                         runCatching { preheatQueue.promote(clicked, neighbors.filterNot { replyAudio.contains(it.turnId) }) }
                     }
                     if (!resynthLocal && voiceKey.isBlank()) throw StageError("没有音频缓存 · 请先配置云端语音 API Key")
                     status.text = if (resynthLocal) "正在端侧合成…" else "正在云端合成…"
+                    setAudioState(turn.id, AudioActionState(AudioActionPhase.SYNTHESIZING, 0.03f, cloud = !resynthLocal))
                     val sentences = sentencesFor(turn.text)
-                    try { speakReplay(resynthLocal, voiceKey, sentences, ::play) } finally { sentences.cancel() }
+                    try {
+                        speakReplay(resynthLocal, voiceKey, sentences, ::play)
+                        setAudioState(turn.id, AudioActionState(AudioActionPhase.SYNTHESIZING, 1f, cloud = !resynthLocal))
+                    } finally { sentences.cancel() }
                 }
                 track?.drain()
-                if (capture != null) saveReplyAudio(turn.id, capture, original = false, local = resynthLocal)
+                if (capture != null) {
+                    saveReplyAudio(turn.id, capture, original = false, local = resynthLocal)
+                    val cached = withContext(Dispatchers.IO) { replyAudio.contains(turn.id) }
+                    if (cached) syncTurnAudioSource(turn, resynthLocal)
+                }
                 if (token == generation) status.text = "重听结束 · ${voiceMode()}"
             } catch (_: TimeoutCancellationException) {
                 if (token == generation) status.text = "重听超时，可再试一次"
@@ -881,10 +923,10 @@ class MainActivity : Activity() {
             } finally {
                 track?.close()
                 if (speaker === track) speaker = null
-                button.setImageResource(R.drawable.ic_replay_speaker)
-                button.contentDescription = "重听搭子的这条回复"
-                if (replayButton === button) replayButton = null
-                if (token == generation) replayId = null
+                if (token == generation) {
+                    if (replayId == turn.id) replayId = null
+                    setAudioState(turn.id, null)
+                }
             }
         }
     }
@@ -1055,6 +1097,10 @@ class MainActivity : Activity() {
         var firstAudio: Long? = null
         var cloudStarted = false
         var speechError = unavailable
+        var savedReplyId: String? = null
+        var generatedPcmBytes = 0
+        var audioRate = 0
+        var synthesisFinished = false
         val capture = ReplyAudioCapture()
         val playback = if (route == SpeechRoute.SILENT || unavailable != null) null else async {
             var track: PcmSpeaker? = null
@@ -1068,6 +1114,18 @@ class MainActivity : Activity() {
                         status.text = "搭子正在朗读…"
                     }
                     capture.append(pcm, rate)
+                    generatedPcmBytes += pcm.size
+                    audioRate = rate
+                    savedReplyId?.let { id ->
+                        setAudioState(
+                            id,
+                            AudioActionState(
+                                AudioActionPhase.SYNTHESIZING,
+                                AudioProgress.fraction(all.toString(), generatedPcmBytes, audioRate),
+                                cloud = !localTts,
+                            ),
+                        )
+                    }
                     s.write(pcm)
                 }
                 if (localTts) offlineVoice.synthesize(pipe, ::play)
@@ -1076,6 +1134,10 @@ class MainActivity : Activity() {
                     if (isMuted() || turnId != generation) throw CancellationException()
                     cloudStarted = true
                 }) { play(it, 16_000) }
+                synthesisFinished = true
+                savedReplyId?.let {
+                    setAudioState(it, AudioActionState(AudioActionPhase.SYNTHESIZING, 1f, cloud = !localTts))
+                }
                 track?.drain()
                 true
             } catch (e: TimeoutCancellationException) {
@@ -1104,8 +1166,21 @@ class MainActivity : Activity() {
             val cloudReserved = cloudStarted || (route == SpeechRoute.CLOUD && playback?.isActive == true)
             val saved = addTurn("assistant", reply, silent = route == SpeechRoute.SILENT || isMuted(),
                 localTts = localTts, cloudTts = cloudReserved)
+            savedReplyId = saved.id
             val target = PreheatTarget(session.id, saved.id)
             render()
+            if (playback?.isActive == true) {
+                val state = when {
+                    synthesisFinished -> AudioActionState(AudioActionPhase.SYNTHESIZING, 1f, cloud = cloudReserved)
+                    firstAudio != null -> AudioActionState(
+                        AudioActionPhase.SYNTHESIZING,
+                        AudioProgress.fraction(reply, generatedPcmBytes, audioRate),
+                        cloud = cloudReserved,
+                    )
+                    else -> AudioActionState(AudioActionPhase.LOADING, cloud = cloudReserved)
+                }
+                setAudioState(saved.id, state)
+            }
             status.text = when {
                 isMuted() -> readyStatus()
                 playback?.isActive != true -> speechError ?: readyStatus()
@@ -1124,13 +1199,16 @@ class MainActivity : Activity() {
             }
             if (played) {
                 saveReplyAudio(saved.id, capture, local = localTts)
-                if (withContext(Dispatchers.IO) { replyAudio.contains(saved.id) }) {
+                val cached = withContext(Dispatchers.IO) { replyAudio.contains(saved.id) }
+                if (cached) {
+                    actualLocalAudio[saved.id] = localTts
                     withContext(Dispatchers.IO) { runCatching { preheatQueue.complete(target) } }
                 }
             }
             if (turnId == generation) status.text = speechError?.takeUnless { isMuted() } ?: readyStatus()
             if (played) firstAudio else null
         } finally {
+            savedReplyId?.takeIf { turnId == generation }?.let { setAudioState(it, null) }
             pipe.cancel(); playback?.cancel()
             if (autoSpeech === playback) autoSpeech = null
         }
