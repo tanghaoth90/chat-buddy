@@ -193,7 +193,6 @@ class MainActivity : Activity() {
     private val ink = Color.rgb(21, 42, 40)
     private val muted = Color.rgb(83, 111, 108)
     private val accent = Color.rgb(17, 108, 103)
-    private val cloudBubble = Color.rgb(226, 239, 253)
     private val chatBg = Color.rgb(241, 247, 246)
     private var listIndex = 0
     private var listTop = 0
@@ -697,16 +696,8 @@ class MainActivity : Activity() {
         if (!user) row.addView(avatar(30).apply {
             layoutParams = LinearLayout.LayoutParams(dp(30), dp(30)).apply { marginEnd = dp(8); topMargin = dp(2) }
         })
-        val cloudBubbleForTurn = !user && turn != null && showsCloudBubble(turn, actualLocalAudio[turn.id])
         val card = column().apply {
-            background = rounded(
-                when {
-                    user -> Color.rgb(210, 239, 231)
-                    cloudBubbleForTurn -> cloudBubble
-                    else -> Color.WHITE
-                },
-                16,
-            )
+            background = rounded(if (user) Color.rgb(210, 239, 231) else Color.WHITE, 16)
             setPadding(dp(13), dp(9), dp(13), dp(9))
         }
         if (caption != null) card.addView(label(caption, 12f, accent, true).apply { setPadding(0, 0, 0, dp(3)) })
@@ -722,7 +713,7 @@ class MainActivity : Activity() {
         if (!draft && turn?.role == "assistant") {
             val action = AudioActionButton(this)
             audioButtons[turn.id] = action
-            action.bind(audioStates[turn.id])
+            action.bind(audioStates[turn.id] ?: idleAudioState(turn.id))
             action.setOnClickListener { onAudioAction(turn) }
             row.addView(action, LinearLayout.LayoutParams(dp(34), dp(34)).apply {
                 marginStart = dp(8)
@@ -737,9 +728,17 @@ class MainActivity : Activity() {
         else replay(turn)
     }
 
+    // The idle button still has to show which engine produced this reply's audio, so resting state
+    // carries the cloud flag instead of collapsing to a neutral icon.
+    private fun idleAudioState(turnId: String): AudioActionState {
+        val turn = history.firstOrNull { it.id == turnId }
+        val cloud = turn != null && isCloudAudio(turn, actualLocalAudio[turnId])
+        return AudioActionState(AudioActionPhase.IDLE, cloud = cloud)
+    }
+
     private fun setAudioState(turnId: String, state: AudioActionState?) {
         if (state == null) audioStates.remove(turnId) else audioStates[turnId] = state
-        audioButtons[turnId]?.bind(state)
+        audioButtons[turnId]?.bind(state ?: idleAudioState(turnId))
     }
 
     private fun syncTurnAudioSource(turn: Turn, local: Boolean) {
@@ -823,7 +822,7 @@ class MainActivity : Activity() {
         kickPreheat()
         replayId = null
         audioStates.clear()
-        audioButtons.values.forEach { it.bind(null) }
+        audioButtons.forEach { (id, button) -> button.bind(idleAudioState(id)) }
         retrySignal = null
         mic = null; speaker?.close(); speaker = null
         previewUser = ""; previewReply = ""

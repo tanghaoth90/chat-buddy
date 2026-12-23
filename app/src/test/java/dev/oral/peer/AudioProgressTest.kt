@@ -23,12 +23,12 @@ class AudioProgressTest {
     }
 
     @Test
-    fun decodedAudioSourceOverridesHistoricalCloudFlagForBubbleColor() {
+    fun decodedAudioSourceOverridesHistoricalCloudFlagForTheCloudMarker() {
         val staleLocal = Turn("assistant", "Hi", cloudTts = true)
-        assertFalse(showsCloudBubble(staleLocal, actualLocalAudio = true))
+        assertFalse(isCloudAudio(staleLocal, actualLocalAudio = true))
         val actualCloud = Turn("assistant", "Hi", cloudTts = false)
-        assertTrue(showsCloudBubble(actualCloud, actualLocalAudio = false))
-        assertTrue(showsCloudBubble(Turn("assistant", "Hi", cloudTts = true)))
-        assertFalse(showsCloudBubble(Turn("user", "Hi", cloudTts = true)))
+        assertTrue(isCloudAudio(actualCloud, actualLocalAudio = false))
+        assertTrue(isCloudAudio(Turn("assistant", "Hi", cloudTts = true)))
+        assertFalse(isCloudAudio(Turn("user", "Hi", cloudTts = true)))
     }
 }

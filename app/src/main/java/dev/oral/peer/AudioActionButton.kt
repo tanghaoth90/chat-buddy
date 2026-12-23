@@ -24,21 +24,24 @@ internal data class AudioActionState(
 
 internal class AudioActionButton(context: Context) : FrameLayout(context) {
     private val accentLocal = Color.rgb(17, 108, 103)
-    private val accentCloud = Color.rgb(37, 99, 235)
     private val baseLocal = Color.rgb(233, 244, 241)
-    private val baseCloud = Color.rgb(222, 235, 253)
+    // Cloud replies are marked on the button itself, not on the bubble: a deep blue disc with a
+    // white glyph stays readable next to the white assistant card.
+    private val baseCloud = Color.rgb(30, 64, 175)
+    private val iconCloud = Color.WHITE
+    private val ringCloud = Color.rgb(191, 219, 254)
     private val base = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(baseLocal) }
     private val icon = ImageView(context)
     private val ring = ProgressRing(context)
     private var current: AudioActionState? = null
+    private var backgroundCloud: Boolean? = null
 
     init {
         val size = dp(34)
         layoutParams = LayoutParams(size, size)
         isClickable = true
         stateListAnimator = null
-        val mask = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.WHITE) }
-        background = RippleDrawable(ColorStateList.valueOf(0x33266864), base, mask)
+        drawBackground(cloud = false)
         addView(ring, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(icon, LayoutParams(dp(18), dp(18)).apply { gravity = Gravity.CENTER })
         scaleType()
@@ -49,14 +52,23 @@ internal class AudioActionButton(context: Context) : FrameLayout(context) {
         icon.scaleType = ImageView.ScaleType.CENTER_INSIDE
     }
 
+    private fun drawBackground(cloud: Boolean) {
+        if (backgroundCloud == cloud) return
+        backgroundCloud = cloud
+        base.setColor(if (cloud) baseCloud else baseLocal)
+        val mask = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.WHITE) }
+        val ripple = if (cloud) 0x40FFFFFF else 0x33266864
+        background = RippleDrawable(ColorStateList.valueOf(ripple), base, mask)
+    }
+
     fun bind(state: AudioActionState?) {
         current = state
         val phase = state?.phase ?: AudioActionPhase.IDLE
         val cloud = state?.cloud == true
-        val tint = if (cloud) accentCloud else accentLocal
-        base.setColor(if (cloud) baseCloud else baseLocal)
-        icon.setColorFilter(tint)
-        ring.tint = tint
+        drawBackground(cloud)
+        icon.setColorFilter(if (cloud) iconCloud else accentLocal)
+        ring.tint = if (cloud) ringCloud else accentLocal
+        ring.track = if (cloud) 0x55FFFFFF else 0x22000000
         when (phase) {
             AudioActionPhase.IDLE -> {
                 ring.visibility = GONE
@@ -101,6 +113,8 @@ internal class AudioActionButton(context: Context) : FrameLayout(context) {
         private var animator: ValueAnimator? = null
         var tint: Int = Color.rgb(17, 108, 103)
             set(value) { field = value; invalidate() }
+        var track: Int = 0x22000000
+            set(value) { field = value; invalidate() }
         var progress: Float? = null
             set(value) {
                 field = value
@@ -112,7 +126,7 @@ internal class AudioActionButton(context: Context) : FrameLayout(context) {
             val stroke = dp(2.5f)
             paint.strokeWidth = stroke
             oval.set(stroke / 2, stroke / 2, width - stroke / 2, height - stroke / 2)
-            paint.color = tint and 0x00FFFFFF or 0x22000000
+            paint.color = track
             canvas.drawArc(oval, 0f, 360f, false, paint)
             paint.color = tint
             val p = progress
