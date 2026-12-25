@@ -10,8 +10,8 @@ android {
         applicationId = "dev.oral.peer"
         minSdk = 26
         targetSdk = 34
-        versionCode = 39
-        versionName = "0.10.3"
+        versionCode = 40
+        versionName = "0.10.4"
         testInstrumentationRunner = "dev.oral.peer.OfflineVoiceSmoke"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }

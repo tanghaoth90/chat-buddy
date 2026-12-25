@@ -199,13 +199,30 @@ internal class Cloud {
         })
     }
 
-    suspend fun reply(source: LlmSource, key: String, history: List<Turn>, onDelta: (String) -> Unit): String {
-        val messages = JSONArray().put(json("role" to "system", "content" to """
-            You are a near-peer friend helping a Chinese-native adult practise spoken English while talking about everyday life. The user leads the topic.
-            Respond casually, mostly in English, with one or two short spoken sentences; usually ask one natural follow-up question. Keep vocabulary one step above their level, not childish.
-            Understand mixed Chinese and English and offer the everyday English word naturally in your own reply. If the meaning is clear, let minor mistakes pass; use a subtle natural recast when useful.
-            Never grade, list mistakes, lecture, or switch to teacher mode. Plain speech only: no markdown, role labels, or stage directions.
-        """.trimIndent()))
+    suspend fun reply(
+        source: LlmSource,
+        key: String,
+        history: List<Turn>,
+        references: List<GlossaryEntry>,
+        onDelta: (String) -> Unit,
+    ): String {
+        val systemPrompt = buildString {
+            append("""
+                You are a near-peer friend helping a Chinese-native adult practise spoken English while talking about everyday life. The user leads the topic.
+                Respond casually, mostly in English, with one or two short spoken sentences; usually ask one natural follow-up question. Keep vocabulary one step above their level, not childish.
+                Understand mixed Chinese and English and offer the everyday English word naturally in your own reply. If the meaning is clear, let minor mistakes pass; use a subtle natural recast when useful.
+                Never grade, list mistakes, lecture, or switch to teacher mode. Plain speech only: no markdown, role labels, or stage directions.
+            """.trimIndent())
+            if (references.isNotEmpty()) {
+                append("\n\nReference expressions the learner has met before. These are optional hints, not a required script:")
+                references.forEach { entry ->
+                    append("\n- ").append(entry.phrase)
+                    if (entry.context.isNotBlank()) append(" (").append(entry.context).append(")")
+                }
+                append("\nUse one only when it fits the current topic naturally; skipping them is fine. Balance recycling a familiar expression with a few everyday new words. Never list these expressions in your reply or force them in.")
+            }
+        }
+        val messages = JSONArray().put(json("role" to "system", "content" to systemPrompt))
         // Send the full session (capped at SESSION_TURN_LIMIT), not a sliding window:
         // nested prefixes let DeepSeek disk-cache every earlier turn, and cache-hit tokens
         // are ~50x cheaper than miss tokens. Sliding the window breaks the prefix after the

@@ -68,6 +68,7 @@ class MainActivity : Activity() {
     private val actualLocalAudio = mutableMapOf<String, Boolean>()
     private val replyAudio by lazy { ReplyAudioStore(filesDir) }
     private val preheatQueue by lazy { PreheatQueue(filesDir) }
+    private val glossary by lazy { GlossaryStore(filesDir) }
     private var preheatJob: Job? = null
     private var autoSpeech: Job? = null
     private val power by lazy { getSystemService(PowerManager::class.java) }
@@ -711,6 +712,7 @@ class MainActivity : Activity() {
         card.addView(message, LinearLayout.LayoutParams(-2, -2))
         row.addView(card, LinearLayout.LayoutParams(-2, -2))
         if (!draft && turn?.role == "assistant") {
+            card.setOnLongClickListener { saveToGlossary(turn); true }
             val action = AudioActionButton(this)
             audioButtons[turn.id] = action
             action.bind(audioStates[turn.id] ?: idleAudioState(turn.id))
@@ -726,6 +728,23 @@ class MainActivity : Activity() {
     private fun onAudioAction(turn: Turn) {
         if (replayId == turn.id || audioStates[turn.id] != null) reset("已停止播放")
         else replay(turn)
+    }
+
+    // Long-press an assistant reply to keep that expression/sentence for later sessions.
+    // Entries are only added on an explicit user action; raw chat is never auto-indexed.
+    private fun saveToGlossary(turn: Turn) {
+        val text = turn.text.trim()
+        if (text.isEmpty()) return
+        scope.launch(Dispatchers.IO) {
+            val added = runCatching { glossary.add(text, "", session.id) }.getOrElse { false }
+            withContext(Dispatchers.Main.immediate) {
+                Toast.makeText(
+                    this@MainActivity,
+                    if (added) "已加入生词本" else "这条已经在生词本里",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
     }
 
     // The idle button still has to show which engine produced this reply's audio, so resting state
@@ -1152,8 +1171,11 @@ class MainActivity : Activity() {
         autoSpeech = playback
         fun send(sentence: String) { if (playback?.isActive == true) pipe.trySend(sentence) }
         var committed = false
+        val references = withContext(Dispatchers.IO) {
+            runCatching { glossary.sample(session.id) }.getOrDefault(emptyList())
+        }
         try {
-            val reply = cloud.reply(source, llmKey, history.toList()) { delta ->
+            val reply = cloud.reply(source, llmKey, history.toList(), references) { delta ->
                 val text = all.append(delta).toString()
                 ui.launch { if (turnId == generation && !committed) { previewReply = text; render() } }
                 chunks.push(delta, ::send)
