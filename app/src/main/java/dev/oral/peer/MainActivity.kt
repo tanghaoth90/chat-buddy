@@ -24,10 +24,7 @@ import android.text.InputType
 import android.text.SpannableStringBuilder
 import android.text.TextUtils
 import android.text.style.StyleSpan
-import android.view.ActionMode
 import android.view.Gravity
-import android.view.Menu
-import android.view.MenuItem
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewTreeObserver
@@ -714,10 +711,7 @@ class MainActivity : Activity() {
             val reserved = dp(28 + 38 + 42 + 26)
             maxWidth = minOf(dp(420), resources.displayMetrics.widthPixels - reserved)
             setLineSpacing(dp(2).toFloat(), 1f)
-            if (!draft) {
-                setTextIsSelectable(true)
-                if (turn?.role == "assistant") enableGlossarySelection(this)
-            }
+            if (!draft) setTextIsSelectable(true)
         }
         card.addView(message, LinearLayout.LayoutParams(-2, -2))
         row.addView(card, LinearLayout.LayoutParams(-2, -2))
@@ -737,42 +731,6 @@ class MainActivity : Activity() {
     private fun onAudioAction(turn: Turn) {
         if (replayId == turn.id || audioStates[turn.id] != null) reset("已停止播放")
         else replay(turn)
-    }
-
-    private fun enableGlossarySelection(view: TextView) {
-        val saveItem = android.view.Menu.FIRST + 50
-        view.customSelectionActionModeCallback = object : ActionMode.Callback {
-            override fun onCreateActionMode(mode: ActionMode, menu: Menu): Boolean {
-                menu.add(Menu.NONE, saveItem, Menu.NONE, "加入生词本")
-                    .setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
-                return true
-            }
-            override fun onPrepareActionMode(mode: ActionMode, menu: Menu) = false
-            override fun onDestroyActionMode(mode: ActionMode) = Unit
-            override fun onActionItemClicked(mode: ActionMode, item: MenuItem): Boolean {
-                if (item.itemId != saveItem) return false
-                val start = minOf(view.selectionStart, view.selectionEnd)
-                val end = maxOf(view.selectionStart, view.selectionEnd)
-                if (start >= 0 && end > start && end <= view.text.length) {
-                    saveToGlossary(view.text.subSequence(start, end).toString())
-                }
-                mode.finish()
-                return true
-            }
-        }
-    }
-
-    private fun saveToGlossary(text: String) {
-        scope.launch {
-            val result = withContext(Dispatchers.IO) { runCatching { glossary.add(text) }.getOrNull() }
-            val message = when (result) {
-                GlossaryResult.ADDED -> "已加入生词本"
-                GlossaryResult.DUPLICATE -> "这条已经在生词本里"
-                GlossaryResult.INVALID -> "请选择不超过 $GLOSSARY_EXPRESSION_LIMIT 字符的词、短语或句子"
-                null -> "生词本暂时无法保存，请稍后重试"
-            }
-            Toast.makeText(this@MainActivity, message, Toast.LENGTH_SHORT).show()
-        }
     }
 
     private fun bindAudioButton(id: String) {
@@ -1327,9 +1285,18 @@ class MainActivity : Activity() {
         showReviewPage(target, previous, "正在用${source.label}整理这一段对话…", busy = true)
         reviewJob = scope.launch {
             try {
-                val text = cloud.review(source, llmKey, input)
-                val saved = withContext(Dispatchers.IO) { reviews.save(target.id, target.title, text) }
-                if (page == Page.REVIEW && token == navigation) showReviewPage(target, saved)
+                val review = cloud.review(source, llmKey, input)
+                val (saved, note) = withContext(Dispatchers.IO) {
+                    val saved = reviews.save(target.id, target.title, review.body)
+                    val note = if (!review.vocabularyParsed) "复盘已保存，但未能提取生词。可重新生成。"
+                    else try {
+                        val count = glossary.merge(review.vocabulary)
+                        if (count > 0) "生词本新增 $count 条" else "生词本无新增"
+                    } catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { "复盘已保存，但生词本更新失败。可重新生成。" }
+                    saved to note
+                }
+                if (page == Page.REVIEW && token == navigation) showReviewPage(target, saved, note)
             } catch (_: TimeoutCancellationException) {
                 if (page == Page.REVIEW && token == navigation) showReviewPage(target, previous, "复盘超时，可以重试。")
             } catch (e: CancellationException) { throw e }
@@ -1356,16 +1323,10 @@ class MainActivity : Activity() {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             setPadding(0, 0, 0, dp(12))
         })
-        if (saved != null) {
-            content.addView(label("长按选中值得练的表达，在菜单里点「加入生词本」。", 13f, muted).apply {
-                setPadding(0, 0, 0, dp(10))
-            })
-            content.addView(label(formatReview(saved.body), 16f).apply {
-                background = rounded(Color.WHITE, 16); setPadding(dp(16), dp(14), dp(16), dp(14))
-                setLineSpacing(dp(4).toFloat(), 1f); setTextIsSelectable(true)
-                enableGlossarySelection(this)
-            }, LinearLayout.LayoutParams(-1, -2))
-        }
+        if (saved != null) content.addView(label(formatReview(saved.body), 16f).apply {
+            background = rounded(Color.WHITE, 16); setPadding(dp(16), dp(14), dp(16), dp(14))
+            setLineSpacing(dp(4).toFloat(), 1f); setTextIsSelectable(true)
+        }, LinearLayout.LayoutParams(-1, -2))
         val panel = ScrollView(this).apply { addView(content); isFillViewport = true }
         root.addView(panel, LinearLayout.LayoutParams(-1, 0, 1f))
         if (hasSpeech && !busy) {

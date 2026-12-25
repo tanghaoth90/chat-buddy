@@ -8,33 +8,30 @@ import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.util.Locale
 import kotlin.random.Random
 
-internal const val GLOSSARY_EXPRESSION_LIMIT = 240
-internal enum class GlossaryResult { ADDED, DUPLICATE, INVALID }
-
-// Only the exact expression selected by the learner is stored. No inferred meaning, source
-// transcript, or model rewrite belongs in the glossary or in the next session's hints.
+// Store expressions only, not the evidence quotes or chat transcript used to select them.
 internal class GlossaryStore(dataDir: File) {
     private val file = File(dataDir, "glossary.json")
 
     fun all(): List<String> = synchronized(lock) { load() }
 
-    fun add(text: String): GlossaryResult {
-        val phrase = text.trim().replace(Regex("\\s+"), " ")
-        if (phrase.length > GLOSSARY_EXPRESSION_LIMIT || phrase.none { it.isLetterOrDigit() }) {
-            return GlossaryResult.INVALID
+    fun merge(expressions: List<String>): Int {
+        val phrases = expressions.map { normalizeExpressionSpacing(it) }.filter {
+            it.length <= GLOSSARY_EXPRESSION_LIMIT && it.any(Char::isLetterOrDigit)
         }
+        if (phrases.isEmpty()) return 0
         return synchronized(lock) {
             val entries = load()
-            if (entries.any { key(it) == key(phrase) }) return@synchronized GlossaryResult.DUPLICATE
-            persist(entries + phrase)
-            GlossaryResult.ADDED
+            val seen = entries.mapTo(mutableSetOf(), ::key)
+            val added = phrases.filter { seen.add(key(it)) }
+            if (added.isNotEmpty()) persist(entries + added)
+            added.size
         }
     }
 
     fun sample(limit: Int = 24, random: Random = Random.Default): List<String> =
-        all().shuffled(random).take(limit)
+        all().distinctBy(::key).shuffled(random).take(limit)
 
-    private fun key(text: String) = text.trim().replace('’', '\'').trimEnd('.', '!', '?')
+    private fun key(text: String) = normalizeExpressionSpacing(text).replace('’', '\'').trimEnd('.', '!', '?')
         .trimEnd().lowercase(Locale.ROOT)
 
     private fun load(): List<String> {
