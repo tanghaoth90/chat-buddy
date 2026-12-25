@@ -24,7 +24,10 @@ import android.text.InputType
 import android.text.SpannableStringBuilder
 import android.text.TextUtils
 import android.text.style.StyleSpan
+import android.view.ActionMode
 import android.view.Gravity
+import android.view.Menu
+import android.view.MenuItem
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewTreeObserver
@@ -65,7 +68,8 @@ class MainActivity : Activity() {
     private var replayId: String? = null
     private val audioStates = mutableMapOf<String, AudioActionState>()
     private val audioButtons = mutableMapOf<String, AudioActionButton>()
-    private val actualLocalAudio = mutableMapOf<String, Boolean>()
+    private var cachedAudio = emptyMap<String, CachedAudio>()
+    private var audioRefresh: Job? = null
     private val replyAudio by lazy { ReplyAudioStore(filesDir) }
     private val preheatQueue by lazy { PreheatQueue(filesDir) }
     private val glossary by lazy { GlossaryStore(filesDir) }
@@ -112,9 +116,7 @@ class MainActivity : Activity() {
                     offlineVoice.synthesize(sentences, { pcm, rate -> capture.append(pcm, rate) }) {
                         withContext(Dispatchers.Main.immediate) { mayPreheat() && generation == generationAtStart }
                     }
-                    withContext(Dispatchers.IO) {
-                        capture.complete(original = false, local = true)?.let { replyAudio.save(turn.id, it) }
-                    }
+                    saveReplyAudio(turn.id, capture, original = false, local = true)
                     Log.i("OralTts", "preheat finished")
                 } catch (_: PreheatYielded) {
                     Log.i("OralTts", "preheat yielded to foreground or power gate")
@@ -182,7 +184,10 @@ class MainActivity : Activity() {
         apiSettings = runCatching { apiStore.load() }.getOrNull()
         store = SessionStore(filesDir).also { it.migrateLegacy() }
         reviews = ReviewStore(filesDir)
-        scope.launch(Dispatchers.IO) { runCatching { replyAudio.prune() } }
+        scope.launch {
+            withContext(Dispatchers.IO) { runCatching { replyAudio.prune() } }
+            refreshAudioBadges()
+        }
         val id = savedInstanceState?.getString("session")
         val restored = id?.let { runCatching { store.load(it) }.getOrNull() }
         if (restored == null) showSessions() else {
@@ -328,6 +333,7 @@ class MainActivity : Activity() {
     }
 
     private fun showChat(target: ChatSession, restore: Boolean = false) {
+        if (!::session.isInitialized || session.id != target.id) cachedAudio = emptyMap()
         session = target
         page = Page.CHAT
         dialogueDirty = true
@@ -447,6 +453,7 @@ class MainActivity : Activity() {
         composer.addView(controls); root.addView(composer)
         setContentView(root)
         render()
+        refreshAudioBadges()
         if (y != null) afterLayout(scroll) { it.scrollTo(0, y); stickToBottom = !it.canScrollVertically(1) }
         if (textMode) input.post {
             input.requestFocus()
@@ -707,15 +714,17 @@ class MainActivity : Activity() {
             val reserved = dp(28 + 38 + 42 + 26)
             maxWidth = minOf(dp(420), resources.displayMetrics.widthPixels - reserved)
             setLineSpacing(dp(2).toFloat(), 1f)
-            if (!draft) setTextIsSelectable(true)
+            if (!draft) {
+                setTextIsSelectable(true)
+                if (turn?.role == "assistant") enableGlossarySelection(this)
+            }
         }
         card.addView(message, LinearLayout.LayoutParams(-2, -2))
         row.addView(card, LinearLayout.LayoutParams(-2, -2))
         if (!draft && turn?.role == "assistant") {
-            card.setOnLongClickListener { saveToGlossary(turn); true }
             val action = AudioActionButton(this)
             audioButtons[turn.id] = action
-            action.bind(audioStates[turn.id] ?: idleAudioState(turn.id))
+            bindAudioButton(turn.id)
             action.setOnClickListener { onAudioAction(turn) }
             row.addView(action, LinearLayout.LayoutParams(dp(34), dp(34)).apply {
                 marginStart = dp(8)
@@ -730,38 +739,67 @@ class MainActivity : Activity() {
         else replay(turn)
     }
 
-    // Long-press an assistant reply to keep that expression/sentence for later sessions.
-    // Entries are only added on an explicit user action; raw chat is never auto-indexed.
-    private fun saveToGlossary(turn: Turn) {
-        val text = turn.text.trim()
-        if (text.isEmpty()) return
-        scope.launch(Dispatchers.IO) {
-            val added = runCatching { glossary.add(text, "", session.id) }.getOrElse { false }
-            withContext(Dispatchers.Main.immediate) {
-                Toast.makeText(
-                    this@MainActivity,
-                    if (added) "已加入生词本" else "这条已经在生词本里",
-                    Toast.LENGTH_SHORT,
-                ).show()
+    private fun enableGlossarySelection(view: TextView) {
+        val saveItem = android.view.Menu.FIRST + 50
+        view.customSelectionActionModeCallback = object : ActionMode.Callback {
+            override fun onCreateActionMode(mode: ActionMode, menu: Menu): Boolean {
+                menu.add(Menu.NONE, saveItem, Menu.NONE, "加入生词本")
+                    .setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
+                return true
+            }
+            override fun onPrepareActionMode(mode: ActionMode, menu: Menu) = false
+            override fun onDestroyActionMode(mode: ActionMode) = Unit
+            override fun onActionItemClicked(mode: ActionMode, item: MenuItem): Boolean {
+                if (item.itemId != saveItem) return false
+                val start = minOf(view.selectionStart, view.selectionEnd)
+                val end = maxOf(view.selectionStart, view.selectionEnd)
+                if (start >= 0 && end > start && end <= view.text.length) {
+                    saveToGlossary(view.text.subSequence(start, end).toString())
+                }
+                mode.finish()
+                return true
             }
         }
     }
 
-    // The idle button still has to show which engine produced this reply's audio, so resting state
-    // carries the cloud flag instead of collapsing to a neutral icon.
-    private fun idleAudioState(turnId: String): AudioActionState {
-        val turn = history.firstOrNull { it.id == turnId }
-        val cloud = turn != null && isCloudAudio(turn, actualLocalAudio[turnId])
-        return AudioActionState(AudioActionPhase.IDLE, cloud = cloud)
+    private fun saveToGlossary(text: String) {
+        scope.launch {
+            val result = withContext(Dispatchers.IO) { runCatching { glossary.add(text) }.getOrNull() }
+            val message = when (result) {
+                GlossaryResult.ADDED -> "已加入生词本"
+                GlossaryResult.DUPLICATE -> "这条已经在生词本里"
+                GlossaryResult.INVALID -> "请选择不超过 $GLOSSARY_EXPRESSION_LIMIT 字符的词、短语或句子"
+                null -> "生词本暂时无法保存，请稍后重试"
+            }
+            Toast.makeText(this@MainActivity, message, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun bindAudioButton(id: String) {
+        val state = audioStates[id] ?: AudioActionState(AudioActionPhase.IDLE)
+        audioButtons[id]?.bind(state.copy(cached = cachedAudio[id]))
+    }
+
+    private fun refreshAudioBadges() {
+        if (page != Page.CHAT) return
+        val target = session
+        val ids = history.filter { it.role == "assistant" }.map { it.id }.toSet()
+        audioRefresh?.cancel()
+        audioRefresh = scope.launch {
+            val snapshot = withContext(Dispatchers.IO) { replyAudio.cachedSources(ids) }
+            if (page != Page.CHAT || session !== target) return@launch
+            val previous = cachedAudio
+            cachedAudio = snapshot
+            (previous.keys + snapshot.keys).forEach { if (previous[it] != snapshot[it]) bindAudioButton(it) }
+        }
     }
 
     private fun setAudioState(turnId: String, state: AudioActionState?) {
         if (state == null) audioStates.remove(turnId) else audioStates[turnId] = state
-        audioButtons[turnId]?.bind(state ?: idleAudioState(turnId))
+        bindAudioButton(turnId)
     }
 
     private fun syncTurnAudioSource(turn: Turn, local: Boolean) {
-        actualLocalAudio[turn.id] = local
         val index = history.indexOfFirst { it.id == turn.id }
         if (index >= 0 && history[index].cloudTts == local) {
             history[index] = history[index].copy(cloudTts = !local)
@@ -811,9 +849,20 @@ class MainActivity : Activity() {
         }
     }
 
+    private var createSessionJob: Job? = null
+
     private fun newSession() {
-        runCatching { store.create() }.onSuccess { listIndex = 0; listTop = 0; showChat(it) }
-            .onFailure { Toast.makeText(this, "暂时无法创建会话", Toast.LENGTH_SHORT).show() }
+        if (createSessionJob?.isActive == true) return
+        createSessionJob = scope.launch {
+            val hints = withContext(Dispatchers.IO) {
+                runCatching { glossary.sample() }.onFailure { Log.w("OralLLM", "glossary unavailable") }
+            }
+            if (page != Page.SESSIONS || isFinishing) return@launch
+            if (hints.isFailure) Toast.makeText(this@MainActivity, "生词本暂时无法读取，本会话不带旧词", Toast.LENGTH_SHORT).show()
+            runCatching { store.create(hints.getOrDefault(emptyList())) }
+                .onSuccess { listIndex = 0; listTop = 0; showChat(it) }
+                .onFailure { Toast.makeText(this@MainActivity, "暂时无法创建会话", Toast.LENGTH_SHORT).show() }
+        }
     }
 
     private fun goBack() {
@@ -841,7 +890,7 @@ class MainActivity : Activity() {
         kickPreheat()
         replayId = null
         audioStates.clear()
-        audioButtons.forEach { (id, button) -> button.bind(idleAudioState(id)) }
+        audioButtons.keys.forEach(::bindAudioButton)
         retrySignal = null
         mic = null; speaker?.close(); speaker = null
         previewUser = ""; previewReply = ""
@@ -909,11 +958,14 @@ class MainActivity : Activity() {
                     s.write(pcm)
                 }
                 if (clip != null) {
-                    actualLocalAudio[turn.id] = clip.local
+                    cachedAudio = cachedAudio + (turn.id to CachedAudio.fromLocal(clip.local))
                     syncTurnAudioSource(turn, clip.local)
                     setAudioState(turn.id, AudioActionState(AudioActionPhase.PLAYING, cloud = !clip.local))
                     play(clip.pcm, clip.rate)
                 } else {
+                    cachedAudio = cachedAudio - turn.id
+                    bindAudioButton(turn.id)
+                    refreshAudioBadges()
                     withContext(Dispatchers.IO) {
                         runCatching { preheatQueue.promote(clicked, neighbors.filterNot { replyAudio.contains(it.turnId) }) }
                     }
@@ -929,8 +981,9 @@ class MainActivity : Activity() {
                 track?.drain()
                 if (capture != null) {
                     saveReplyAudio(turn.id, capture, original = false, local = resynthLocal)
-                    val cached = withContext(Dispatchers.IO) { replyAudio.contains(turn.id) }
-                    if (cached) syncTurnAudioSource(turn, resynthLocal)
+                    if (replyAudioSource(turn.id) == CachedAudio.fromLocal(resynthLocal) && token == generation) {
+                        syncTurnAudioSource(turn, resynthLocal)
+                    }
                 }
                 if (token == generation) status.text = "重听结束 · ${voiceMode()}"
             } catch (_: TimeoutCancellationException) {
@@ -949,9 +1002,18 @@ class MainActivity : Activity() {
         }
     }
 
-    private suspend fun saveReplyAudio(id: String, capture: ReplyAudioCapture, original: Boolean = true, local: Boolean = false) = withContext(Dispatchers.IO) {
-        ensureActive()
-        capture.complete(original, local)?.let { clip -> runCatching { replyAudio.save(id, clip) } }
+    private suspend fun replyAudioSource(id: String): CachedAudio? = withContext(Dispatchers.IO) {
+        replyAudio.cachedSources(setOf(id))[id]
+    }
+
+    private suspend fun saveReplyAudio(id: String, capture: ReplyAudioCapture, original: Boolean = true, local: Boolean = false) {
+        val clip = capture.complete(original, local) ?: return
+        withContext(Dispatchers.IO) {
+            ensureActive()
+            try { replyAudio.save(id, clip) }
+            catch (e: java.io.IOException) { Log.w("OralTts", "audio cache write did not finish") }
+            finally { withContext(NonCancellable + Dispatchers.Main.immediate) { refreshAudioBadges() } }
+        }
     }
 
     private fun finishMic() {
@@ -1171,11 +1233,8 @@ class MainActivity : Activity() {
         autoSpeech = playback
         fun send(sentence: String) { if (playback?.isActive == true) pipe.trySend(sentence) }
         var committed = false
-        val references = withContext(Dispatchers.IO) {
-            runCatching { glossary.sample(session.id) }.getOrDefault(emptyList())
-        }
         try {
-            val reply = cloud.reply(source, llmKey, history.toList(), references) { delta ->
+            val reply = cloud.reply(source, llmKey, history.toList(), session.glossaryHints) { delta ->
                 val text = all.append(delta).toString()
                 ui.launch { if (turnId == generation && !committed) { previewReply = text; render() } }
                 chunks.push(delta, ::send)
@@ -1220,9 +1279,7 @@ class MainActivity : Activity() {
             }
             if (played) {
                 saveReplyAudio(saved.id, capture, local = localTts)
-                val cached = withContext(Dispatchers.IO) { replyAudio.contains(saved.id) }
-                if (cached) {
-                    actualLocalAudio[saved.id] = localTts
+                if (replyAudioSource(saved.id) != null) {
                     withContext(Dispatchers.IO) { runCatching { preheatQueue.complete(target) } }
                 }
             }
@@ -1299,10 +1356,16 @@ class MainActivity : Activity() {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             setPadding(0, 0, 0, dp(12))
         })
-        if (saved != null) content.addView(label(formatReview(saved.body), 16f).apply {
-            background = rounded(Color.WHITE, 16); setPadding(dp(16), dp(14), dp(16), dp(14))
-            setLineSpacing(dp(4).toFloat(), 1f); setTextIsSelectable(true)
-        }, LinearLayout.LayoutParams(-1, -2))
+        if (saved != null) {
+            content.addView(label("长按选中值得练的表达，在菜单里点「加入生词本」。", 13f, muted).apply {
+                setPadding(0, 0, 0, dp(10))
+            })
+            content.addView(label(formatReview(saved.body), 16f).apply {
+                background = rounded(Color.WHITE, 16); setPadding(dp(16), dp(14), dp(16), dp(14))
+                setLineSpacing(dp(4).toFloat(), 1f); setTextIsSelectable(true)
+                enableGlossarySelection(this)
+            }, LinearLayout.LayoutParams(-1, -2))
+        }
         val panel = ScrollView(this).apply { addView(content); isFillViewport = true }
         root.addView(panel, LinearLayout.LayoutParams(-1, 0, 1f))
         if (hasSpeech && !busy) {
@@ -1349,6 +1412,7 @@ class MainActivity : Activity() {
         }
         if (android.os.Build.VERSION.SDK_INT >= 33) registerReceiver(powerChanges, filter, Context.RECEIVER_NOT_EXPORTED)
         else registerReceiver(powerChanges, filter)
+        refreshAudioBadges()
         kickPreheat()
     }
     override fun onStop() {

@@ -1,7 +1,6 @@
 package dev.oral.peer
 
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -22,13 +21,4 @@ class AudioProgressTest {
         assertEquals(0.97f, AudioProgress.fraction(text, 3_200_000, 16_000), 0.0001f)
     }
 
-    @Test
-    fun decodedAudioSourceOverridesHistoricalCloudFlagForTheCloudMarker() {
-        val staleLocal = Turn("assistant", "Hi", cloudTts = true)
-        assertFalse(isCloudAudio(staleLocal, actualLocalAudio = true))
-        val actualCloud = Turn("assistant", "Hi", cloudTts = false)
-        assertTrue(isCloudAudio(actualCloud, actualLocalAudio = false))
-        assertTrue(isCloudAudio(Turn("assistant", "Hi", cloudTts = true)))
-        assertFalse(isCloudAudio(Turn("user", "Hi", cloudTts = true)))
-    }
 }

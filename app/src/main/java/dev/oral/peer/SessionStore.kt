@@ -27,11 +27,12 @@ internal class ChatSession(
     var createdAt: Long,
     var updatedAt: Long,
     val turns: MutableList<Turn> = mutableListOf(),
+    val glossaryHints: List<String> = emptyList(),
 )
 
 // One small JSON file per conversation. The prototype has few sessions, so scanning the
 // directory keeps the model explicit and avoids bringing in a database dependency for the spike.
-internal class SessionStore(dataDir: File) {
+internal class SessionStore(dataDir: File, private val writeSession: (File, String) -> Unit = ::writeSessionAtomically) {
     private val dir = File(dataDir, "sessions").apply { mkdirs() }
     private val legacy = File(dataDir, "turns.json")
     private val timeLabel = SimpleDateFormat("MM-dd HH:mm", Locale.ROOT)
@@ -89,12 +90,14 @@ internal class SessionStore(dataDir: File) {
             obj.getLong("createdAt"),
             obj.getLong("updatedAt"),
             turns,
+            obj.optJSONArray("glossaryHints")?.let { hints -> List(hints.length()) { hints.getString(it) } }.orEmpty(),
         )
     }
 
-    fun create(): ChatSession {
+    fun create(glossaryHints: List<String>): ChatSession {
         val now = System.currentTimeMillis()
-        return ChatSession(UUID.randomUUID().toString(), "新会话 ${timeLabel.format(Date(now))}", now, now).also(::save)
+        return ChatSession(UUID.randomUUID().toString(), "新会话 ${timeLabel.format(Date(now))}", now, now,
+            glossaryHints = glossaryHints.toList()).also(::save)
     }
 
     fun save(session: ChatSession) {
@@ -113,19 +116,24 @@ internal class SessionStore(dataDir: File) {
             "createdAt" to session.createdAt,
             "updatedAt" to session.updatedAt,
             "turns" to rows,
+            "glossaryHints" to JSONArray(session.glossaryHints),
         )
-        val file = AtomicFile(file(session.id))
-        val out = file.startWrite()
-        try {
-            out.write(obj.toString().toByteArray(Charsets.UTF_8))
-            file.finishWrite(out)
-        } catch (e: Exception) {
-            file.failWrite(out)
-            throw e
-        }
+        writeSession(file(session.id), obj.toString())
     }
 
     companion object {
+        private fun writeSessionAtomically(path: File, text: String) {
+            val file = AtomicFile(path)
+            val out = file.startWrite()
+            try {
+                out.write(text.toByteArray(Charsets.UTF_8))
+                file.finishWrite(out)
+            } catch (e: Exception) {
+                file.failWrite(out)
+                throw e
+            }
+        }
+
         internal fun readTurn(row: JSONObject, sessionId: String, index: Int): Turn {
             val role = row.getString("role")
             val text = row.getString("text")

@@ -27,9 +27,10 @@ internal object AudioProgress {
     }
 }
 
-// Bubble colour no longer carries the engine; this only decides the replay button's blue marker.
-internal fun isCloudAudio(turn: Turn, actualLocalAudio: Boolean? = null): Boolean {
-    if (turn.role != "assistant") return false
-    // A decoded cache header is stronger evidence than the historical reservation flag.
-    return actualLocalAudio?.let { !it } ?: turn.cloudTts
+internal enum class CachedAudio {
+    LOCAL, CLOUD;
+
+    companion object {
+        fun fromLocal(local: Boolean) = if (local) LOCAL else CLOUD
+    }
 }

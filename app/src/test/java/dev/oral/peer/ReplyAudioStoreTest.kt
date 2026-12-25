@@ -54,6 +54,23 @@ class ReplyAudioStoreTest {
         assertEquals(1, File(files.root, "reply-audio").listFiles()!!.size)
     }
 
+    @Test fun badgeSourcesComeFromCompleteClipsWithoutTouchingLru() {
+        val store = ReplyAudioStore(files.root, localQuota = AudioQuota(1, 100))
+        val cloud = id(); val local = id(); val missing = id(); val nextLocal = id()
+        store.save(cloud, ReplyAudio(16_000, bytes))
+        store.save(local, ReplyAudio(24_000, bytes, local = true))
+        val dir = File(files.root, "reply-audio")
+        val stamps = dir.listFiles()!!.associate { it.name to it.lastModified() }
+        val reopened = ReplyAudioStore(files.root, localQuota = AudioQuota(1, 100))
+        assertEquals(mapOf(cloud to CachedAudio.CLOUD, local to CachedAudio.LOCAL),
+            reopened.cachedSources(setOf(cloud, local, missing)))
+        assertEquals(stamps, dir.listFiles()!!.associate { it.name to it.lastModified() })
+        reopened.save(nextLocal, ReplyAudio(24_000, bytes, local = true))
+        assertEquals(mapOf(cloud to CachedAudio.CLOUD), reopened.cachedSources(setOf(cloud, local)))
+        dir.listFiles()!!.first { it.name.endsWith("$cloud.pcm") }.writeBytes(bytes)
+        assertTrue(reopened.cachedSources(setOf(cloud, local)).isEmpty())
+    }
+
     @Test fun truncatedOrUnknownClipIsACacheMiss() {
         val store = ReplyAudioStore(files.root)
         val id = id()

@@ -19,29 +19,27 @@ internal enum class AudioActionPhase { IDLE, LOADING, SYNTHESIZING, PLAYING }
 internal data class AudioActionState(
     val phase: AudioActionPhase,
     val progress: Float? = null,
-    val cloud: Boolean = false,
+    val cloud: Boolean = false, // Active synthesis route; not a cache marker.
+    val cached: CachedAudio? = null,
 )
 
 internal class AudioActionButton(context: Context) : FrameLayout(context) {
     private val accentLocal = Color.rgb(17, 108, 103)
     private val baseLocal = Color.rgb(233, 244, 241)
-    // Cloud replies are marked on the button itself, not on the bubble: a deep blue disc with a
-    // white glyph stays readable next to the white assistant card.
+    private val baseCachedLocal = Color.rgb(22, 101, 52)
     private val baseCloud = Color.rgb(30, 64, 175)
-    private val iconCloud = Color.WHITE
     private val ringCloud = Color.rgb(191, 219, 254)
+    private val ringLocal = Color.rgb(187, 247, 208)
     private val base = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(baseLocal) }
     private val icon = ImageView(context)
     private val ring = ProgressRing(context)
-    private var current: AudioActionState? = null
-    private var backgroundCloud: Boolean? = null
+    private var backgroundColor: Int? = null
 
     init {
         val size = dp(34)
         layoutParams = LayoutParams(size, size)
         isClickable = true
         stateListAnimator = null
-        drawBackground(cloud = false)
         addView(ring, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(icon, LayoutParams(dp(18), dp(18)).apply { gravity = Gravity.CENTER })
         scaleType()
@@ -52,30 +50,44 @@ internal class AudioActionButton(context: Context) : FrameLayout(context) {
         icon.scaleType = ImageView.ScaleType.CENTER_INSIDE
     }
 
-    private fun drawBackground(cloud: Boolean) {
-        if (backgroundCloud == cloud) return
-        backgroundCloud = cloud
-        base.setColor(if (cloud) baseCloud else baseLocal)
+    private fun drawBackground(color: Int) {
+        if (backgroundColor == color) return
+        backgroundColor = color
+        base.setColor(color)
         val mask = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.WHITE) }
-        val ripple = if (cloud) 0x40FFFFFF else 0x33266864
+        val ripple = if (color != baseLocal) 0x40FFFFFF else 0x33266864
         background = RippleDrawable(ColorStateList.valueOf(ripple), base, mask)
     }
 
     fun bind(state: AudioActionState?) {
-        current = state
         val phase = state?.phase ?: AudioActionPhase.IDLE
         val cloud = state?.cloud == true
-        drawBackground(cloud)
-        icon.setColorFilter(if (cloud) iconCloud else accentLocal)
-        ring.tint = if (cloud) ringCloud else accentLocal
-        ring.track = if (cloud) 0x55FFFFFF else 0x22000000
+        val cached = state?.cached
+        val color = when (cached) {
+            CachedAudio.CLOUD -> baseCloud
+            CachedAudio.LOCAL -> baseCachedLocal
+            null -> baseLocal
+        }
+        drawBackground(color)
+        icon.setColorFilter(if (cached != null) Color.WHITE else accentLocal)
+        ring.tint = when {
+            cached == CachedAudio.CLOUD -> ringCloud
+            cached == CachedAudio.LOCAL -> ringLocal
+            cloud -> baseCloud
+            else -> accentLocal
+        }
+        ring.track = if (cached != null) 0x55FFFFFF else 0x22000000
         when (phase) {
             AudioActionPhase.IDLE -> {
                 ring.visibility = GONE
                 ring.progress = null
                 icon.visibility = VISIBLE
                 icon.setImageResource(R.drawable.ic_replay_speaker)
-                contentDescription = "重听搭子的这条回复"
+                contentDescription = when (cached) {
+                    CachedAudio.CLOUD -> "重听搭子的这条回复，云端音频已缓存"
+                    CachedAudio.LOCAL -> "重听搭子的这条回复，端侧音频已缓存"
+                    null -> "重听搭子的这条回复，音频尚未缓存"
+                }
             }
             AudioActionPhase.LOADING -> {
                 ring.visibility = VISIBLE
@@ -118,7 +130,7 @@ internal class AudioActionButton(context: Context) : FrameLayout(context) {
         var progress: Float? = null
             set(value) {
                 field = value
-                if (value == null) startSpin() else stopSpin()
+                if (value == null && visibility == VISIBLE) startSpin() else stopSpin()
                 invalidate()
             }
 

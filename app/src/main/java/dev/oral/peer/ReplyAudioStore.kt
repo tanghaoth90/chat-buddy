@@ -106,6 +106,13 @@ internal class ReplyAudioStore(
 
     @Synchronized fun contains(id: String): Boolean = slot(id)?.let(::inspect) != null
 
+    // Header-only inspection: badge refresh never loads PCM or promotes LRU entries.
+    @Synchronized fun cachedSources(ids: Set<String>): Map<String, CachedAudio> =
+        if (ids.isEmpty()) emptyMap() else slots().mapNotNull { file ->
+            val id = file.name.removeSuffix(".pcm").substringAfter('-')
+            if (id !in ids) null else inspect(file)?.let { id to CachedAudio.fromLocal(it.local) }
+        }.toMap()
+
     @Synchronized fun read(id: String): ReplyAudio? {
         val file = slot(id) ?: return null
         return try {
