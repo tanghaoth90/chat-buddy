@@ -85,7 +85,7 @@ internal class OfflineVoice(private val models: VoiceModels) {
         pcm: suspend (ByteArray, Int) -> Unit,
         mayPreheat: (suspend () -> Boolean)?,
     ): Unit = withContext(Dispatchers.Default) {
-            val first = sentences.receiveCatching().getOrThrow() ?: return@withContext
+            val first = sentences.receiveCatching().getOrNull() ?: return@withContext
             ttsLock.withLock {
                 if (mayPreheat?.invoke() == false) throw PreheatYielded()
                 val dir = models.requireReady(VoicePack.TTS).absolutePath
@@ -138,13 +138,7 @@ internal class OfflineVoice(private val models: VoiceModels) {
                             // in two tiny calls (each generate() has ~1.5s fixed overhead, which
                             // causes multi-second silences after a one-word opener like "Sure").
                             // Cap the added first-audio wait at 350ms.
-                            val firstGroup = StringBuilder(first)
-                            withTimeoutOrNull(350) {
-                                while (firstGroup.length < 60) {
-                                    val extra = sentences.receiveCatching().getOrThrow() ?: break
-                                    firstGroup.append(' ').append(extra)
-                                }
-                            }
+                            val firstGroup = sentences.completeInitialGroup(first)
                             clips.send(render(firstGroup.toString()))
                             while (true) {
                                 val seed = sentences.receiveCatching().getOrNull() ?: break

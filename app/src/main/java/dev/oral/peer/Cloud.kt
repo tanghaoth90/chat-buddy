@@ -252,7 +252,7 @@ internal class Cloud {
         consumePcm: suspend (ByteArray) -> Unit,
     ) {
         if (voiceKey.isBlank()) throw StageError("云端朗读需要语音 API Key")
-        val first = sentences.receiveCatching().getOrThrow() ?: return
+        val first = sentences.receiveCatching().getOrNull() ?: return
         onStart()
         Log.i("OralTts", "cloud synthesis started")
         // MediaCodec instances are single-threaded; pin all decoder calls to one worker.

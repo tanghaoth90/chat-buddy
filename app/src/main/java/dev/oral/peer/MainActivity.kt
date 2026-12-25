@@ -120,7 +120,7 @@ class MainActivity : Activity() {
                     continue // Keep the task; the loop checks the gate before starting any more work.
                 } catch (e: CancellationException) { throw e }
                 catch (e: java.io.IOException) { if (e !is StageError) throw e else Log.w("OralTts", "preheat could not synthesize") }
-                catch (e: Exception) { Log.w("OralTts", "preheat skipped: ${e.javaClass.simpleName}") }
+                catch (e: Exception) { Log.w("OralTts", "preheat skipped", e) }
                 finally { sentences.cancel() }
             }
             withContext(Dispatchers.IO) { preheatQueue.complete(target) }
@@ -948,6 +948,7 @@ class MainActivity : Activity() {
                 if (token == generation) status.text = "重听超时，可再试一次"
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
+                Log.w("OralTts", "manual replay failed", e)
                 if (token == generation) status.text = (e as? StageError)?.message ?: "暂时无法重听，可再试一次"
             } finally {
                 track?.close()
