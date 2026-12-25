@@ -1289,10 +1289,14 @@ class MainActivity : Activity() {
                 val review = cloud.review(source, llmKey, input)
                 val (saved, note) = withContext(Dispatchers.IO) {
                     val saved = reviews.save(target.id, target.title, review.body)
-                    val note = if (!review.vocabularyParsed) "复盘已保存，但未能提取生词。可重新生成。"
+                    val note = if (!review.vocabularyParsed) "复盘已保存，但生词结果格式异常。可重新生成。"
                     else try {
                         val count = glossary.merge(review.vocabulary)
-                        if (count > 0) "生词本新增 $count 条" else "生词本无新增"
+                        when {
+                            review.vocabulary.isEmpty() -> "复盘已保存，但没有识别到明确关注的表达。"
+                            count > 0 -> "识别 ${review.vocabulary.size} 条，生词本新增 $count 条"
+                            else -> "识别 ${review.vocabulary.size} 条，均已在生词本中"
+                        }
                     } catch (e: CancellationException) { throw e }
                     catch (_: Exception) { "复盘已保存，但生词本更新失败。可重新生成。" }
                     saved to note

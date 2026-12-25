@@ -46,6 +46,48 @@ class ReviewVocabularyTest {
         assertTrue(result.vocabulary.isEmpty())
     }
 
+    @Test fun acceptsHyphenInflectionAndSmallTypoVariantsInLearnerQuote() {
+        val turns = listOf(
+            Turn("assistant", "Ride-hailing is common there."),
+            Turn("user", "I took a ride Hailing car home."),
+            Turn("assistant", "The ticket got clipped at the gate."),
+            Turn("user", "So what is clip?"),
+        )
+        val result = parseReviewVocabulary(
+            "## 复盘\n$REVIEW_VOCABULARY_MARKER\n" +
+                JSONArray(
+                    listOf(
+                        item("ride-hailing car", 2, "I took a ride Hailing car home.", 1),
+                        item("clipped", 4, "So what is clip?", 3),
+                    ),
+                ),
+            turns,
+        )
+        assertEquals(listOf("ride-hailing car", "clipped"), result.vocabulary)
+    }
+
+    @Test fun acceptsStrongInterestReferenceFromAFewTurnsBack() {
+        val turns = listOf(
+            Turn("assistant", "I upgraded the seat out of my own pocket."),
+            Turn("user", "Uh-huh."),
+            Turn("assistant", "It was worth it."),
+            Turn("user", "Interesting expression."),
+        )
+        val result = parseReviewVocabulary(
+            "## 复盘\n$REVIEW_VOCABULARY_MARKER\n" +
+                JSONArray(listOf(item("out of my own pocket", 4, "Interesting expression.", 1))),
+            turns,
+        )
+        assertEquals(listOf("out of my own pocket"), result.vocabulary)
+    }
+
+    @Test fun stripsTrailerWhenDisplayingAnOlderSavedReview() {
+        assertEquals(
+            "## 复盘",
+            reviewDisplayBody("## 复盘\n$REVIEW_VOCABULARY_MARKER\n[]"),
+        )
+    }
+
     @Test fun noInterestAndMalformedTrailerDoNotProduceVocabulary() {
         assertTrue(parse().vocabularyParsed)
         assertTrue(parse().vocabulary.isEmpty())

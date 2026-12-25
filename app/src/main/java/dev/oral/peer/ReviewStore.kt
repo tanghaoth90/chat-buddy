@@ -20,7 +20,7 @@ internal class ReviewStore(dataDir: File) {
             stamp to file
         }.sortedByDescending { it.first }.firstNotNullOfOrNull { (stamp, file) ->
             runCatching {
-                val text = file.readText().substringAfter("\n\n", "").trim()
+                val text = reviewDisplayBody(file.readText().substringAfter("\n\n", ""))
                 if (text.isBlank()) null else SavedReview(text, timestamp().parse(stamp)?.time ?: file.lastModified())
             }.getOrNull()
         }
