@@ -1292,6 +1292,10 @@ class MainActivity : Activity() {
                     val note = if (!review.vocabularyParsed) "复盘已保存，但生词结果格式异常。可重新生成。"
                     else try {
                         val count = glossary.merge(review.vocabulary)
+                        Log.i(
+                            "OralVocab",
+                            "review candidates=${review.candidateCount} accepted=${review.vocabulary.size} added=$count",
+                        )
                         when {
                             review.vocabulary.isEmpty() -> "复盘已保存，但没有识别到明确关注的表达。"
                             count > 0 -> "识别 ${review.vocabulary.size} 条，生词本新增 $count 条"

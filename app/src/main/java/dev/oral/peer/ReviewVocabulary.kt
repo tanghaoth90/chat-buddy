@@ -82,14 +82,14 @@ internal fun parseReviewVocabulary(text: String, history: List<Turn>): ReviewRes
             containsTokenSequence(tokens(user.text), quoteTokens, fuzzy = false)
         if (user.role != "user" || !quoteGrounded) return@mapNotNull null
 
-        // The learner reproduced the expression in the cited message. Tolerate hyphen/spacing,
-        // common inflections and one-character ASR/typing errors; the quote itself is still exact.
-        if (containsTokenSequence(quoteTokens, expressionTokens, fuzzy = true)) {
-            return@mapNotNull expression
-        }
-
         val strongSignal = strongInterestCue.containsMatchIn(quote)
-        if (!learningCue.containsMatchIn(quote) && !strongSignal) return@mapNotNull null
+        val explicitInterest = strongSignal || learningCue.containsMatchIn(quote)
+
+        // A reproduction attempt can be malformed by ASR or learner grammar. It is still only an
+        // interest signal; the canonical saved expression is grounded in an assistant turn below.
+        val reproductionAttempt =
+            containsTokenSequence(quoteTokens, expressionTokens, fuzzy = true)
+        if (!explicitInterest && !reproductionAttempt) return@mapNotNull null
 
         val sourceIndex = item.optInt("source_turn", -1) - 1
         val window = if (strongSignal) 4 else 1
@@ -133,14 +133,34 @@ private fun containsTokenSequence(
 
 private fun tokenMatches(left: String, right: String, fuzzy: Boolean): Boolean {
     if (left == right) return true
-    if (!fuzzy || left.length < 4 || right.length < 4) return false
-    if (oneEditApart(left, right)) return true
+    if (!fuzzy) return false
+    if (stem(left) == stem(right)) return true
+    if (left.length >= 4 && right.length >= 4 && oneEditApart(left, right)) return true
 
-    // clip/clipped, finger/fingers, go/goes-like spoken inflections. The length cap avoids
-    // accepting a long unrelated word merely because it shares a prefix.
+    // clip/clipped, finger/fingers-like spoken inflections. The length cap avoids accepting a
+    // long unrelated word merely because it shares a prefix.
     val shorter = if (left.length <= right.length) left else right
     val longer = if (left.length <= right.length) right else left
-    return longer.startsWith(shorter) && longer.length - shorter.length <= 3
+    return shorter.length >= 4 && longer.startsWith(shorter) && longer.length - shorter.length <= 3
+}
+
+// Matching-only light normalization. Saved phrases still use the model's canonical source span.
+private fun stem(word: String): String {
+    var result = word
+    when {
+        result.length > 4 && result.endsWith("ies") -> {
+            result = result.drop(3) + "y"
+        }
+        result.length > 4 && (result.endsWith("ing") || result.endsWith("ed")) -> {
+            result = result.drop(3)
+            if (result.length >= 3 && result.last() == result[result.length - 2]) {
+                result = result.dropLast(1)
+            }
+        }
+        result.length > 3 && result.endsWith("es") -> result = result.drop(2)
+        result.length > 3 && result.endsWith("s") -> result = result.drop(1)
+    }
+    return result
 }
 
 private fun oneEditApart(left: String, right: String): Boolean {

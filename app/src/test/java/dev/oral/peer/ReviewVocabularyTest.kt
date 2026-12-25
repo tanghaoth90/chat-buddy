@@ -20,7 +20,7 @@ class ReviewVocabularyTest {
     )
 
     @Test fun keepsMarkdownSeparateAndAcceptsGroundedExpressions() {
-        val result = parse(item("swing by", 2, "How do I use ‘swing by’?", 2),
+        val result = parse(item("swing by", 2, "How do I use ‘swing by’?", 1),
             item("drop you off", 3, "这个‘顺路送一下’怎么说？", 4))
         assertEquals("## 复盘\n值得练的表达。", result.body)
         assertTrue(result.vocabularyParsed)
@@ -46,9 +46,9 @@ class ReviewVocabularyTest {
         assertTrue(result.vocabulary.isEmpty())
     }
 
-    @Test fun acceptsHyphenInflectionAndSmallTypoVariantsInLearnerQuote() {
+    @Test fun mapsImperfectLearnerReproductionToAssistantCanonicalForm() {
         val turns = listOf(
-            Turn("assistant", "Ride-hailing is common there."),
+            Turn("assistant", "A ride-hailing car is common there."),
             Turn("user", "I took a ride Hailing car home."),
             Turn("assistant", "The ticket got clipped at the gate."),
             Turn("user", "So what is clip?"),
@@ -64,6 +64,20 @@ class ReviewVocabularyTest {
             turns,
         )
         assertEquals(listOf("ride-hailing car", "clipped"), result.vocabulary)
+    }
+
+    @Test fun rejectsCanonicalExpressionThatIsNotGroundedInAssistantReply() {
+        val turns = listOf(
+            Turn("assistant", "Yeah, that works."),
+            Turn("user", "I took a ride Hailing car home."),
+        )
+        val candidate = item("ride-hailing car", 2, "I took a ride Hailing car home.", 1)
+        val result = parseReviewVocabulary(
+            "## 复盘\n$REVIEW_VOCABULARY_MARKER\n${JSONArray(listOf(candidate))}",
+            turns,
+        )
+        assertTrue(result.vocabularyParsed)
+        assertTrue(result.vocabulary.isEmpty())
     }
 
     @Test fun acceptsStrongInterestReferenceFromAFewTurnsBack() {
