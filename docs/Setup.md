@@ -4,14 +4,14 @@
 
 ## 首页与会话列表
 
-![首页与会话列表](images/home-sessions.png)
+<p align="center"><img src="images/home-sessions.png" width="320" alt="首页会话列表" /></p>
 
 - 首页按最近更新排序，每条会话带小鲨鱼头像、标题（取首句用户原话）、搭子最后一句和时间。
 - 右上角「配置」进设置，「＋ 新会话」开一段新练习。点任意一条进左右气泡聊天。
 
 ## 配置弹窗
 
-![配置弹窗](images/config-dialog.png)
+<p align="center"><img src="images/config-dialog.png" width="320" alt="配置弹窗" /></p>
 
 弹窗自上而下分四块：**语言模型来源**、**练习场景**、**识别与离线模型**、以及下半部分的 **API KEY** 区。当前真机状态如图：语言模型走「DeepSeek 官方」、练习场景是「日常练习」、识别走云端、三个 Key 都已配置。
 
